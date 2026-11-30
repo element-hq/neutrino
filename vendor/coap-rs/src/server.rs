@@ -1,5 +1,5 @@
 #[cfg(feature = "router")]
-use crate::router::{request::Request, Router};
+use crate::router::{Router, request::Request};
 use async_trait::async_trait;
 use coap_lite::{BlockHandler, BlockHandlerConfig, CoapOption, CoapRequest, CoapResponse, Packet};
 use log::debug;
@@ -13,21 +13,21 @@ use tokio::{
     net::UdpSocket,
     select,
     sync::{
-        mpsc::{self, UnboundedReceiver, UnboundedSender},
         Mutex,
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
     },
     task::JoinHandle,
 };
 
-use crate::observer::{encode_coap_uint, Observer};
+use crate::observer::{Observer, encode_coap_uint};
 
 #[cfg(feature = "q-block")]
 use crate::qblock::{
-    drive_receive, drive_send, group_size, parse_missing_request, QBlockConfig, QBlockReceiver,
-    QBlockSender, ResponderSink, TransferKind,
+    QBlockConfig, QBlockConfigSource, QBlockReceiver, QBlockSender, ResponderSink, TransferKind,
+    drive_receive, drive_send, group_size, parse_missing_request,
 };
 #[cfg(feature = "q-block")]
-use coap_lite::{block_handler::BlockValue, MessageType};
+use coap_lite::{MessageType, block_handler::BlockValue};
 #[cfg(feature = "q-block")]
 use std::collections::HashMap;
 
@@ -425,7 +425,7 @@ type QBlockRecv = (SocketAddr, mpsc::Sender<Vec<u8>>);
 ///   authenticated).
 #[cfg(feature = "q-block")]
 struct QBlockServerState {
-    config: QBlockConfig,
+    config: QBlockConfigSource,
     max_body_len: usize,
     max_transfers: usize,
     sends: Mutex<HashMap<Vec<u8>, mpsc::Sender<Vec<u32>>>>,
@@ -444,7 +444,7 @@ fn request_tag_of(packet: &Packet) -> Vec<u8> {
 
 #[cfg(feature = "q-block")]
 impl QBlockServerState {
-    fn new(config: QBlockConfig) -> Self {
+    fn new(config: QBlockConfigSource) -> Self {
         Self::new_with(
             config,
             DEFAULT_QBLOCK_MAX_BODY,
@@ -452,7 +452,7 @@ impl QBlockServerState {
         )
     }
 
-    fn new_with(config: QBlockConfig, max_body_len: usize, max_transfers: usize) -> Self {
+    fn new_with(config: QBlockConfigSource, max_body_len: usize, max_transfers: usize) -> Self {
         Self {
             config,
             max_body_len,
@@ -495,6 +495,7 @@ impl QBlockServerState {
         self: &Arc<Self>,
         request: &CoapRequest<SocketAddr>,
         respond: Arc<dyn Responder>,
+        config: QBlockConfig,
     ) -> bool {
         let szx = match request
             .message
@@ -503,7 +504,7 @@ impl QBlockServerState {
         {
             Some(req_block) => req_block.size_exponent,
             None => {
-                let Some(size) = self.config.assume_peer_block_size else {
+                let Some(size) = config.assume_peer_block_size else {
                     return false;
                 };
                 match BlockValue::new(0, false, size) {
@@ -538,16 +539,16 @@ impl QBlockServerState {
         let (tx, rx) = mpsc::channel::<Vec<u32>>(16);
         self.sends.lock().await.insert(token.clone(), tx);
 
+        let linger = config.recovery_linger();
         let sender = QBlockSender::new(
             template,
             CoapOption::QBlock2,
             body.into(),
             szx,
             TransferKind::Non,
-            self.config.clone(),
+            config,
             seed,
         );
-        let linger = self.config.non_receive_timeout * (self.config.non_max_retransmit + 2);
         let sink = ResponderSink(respond);
         let state = self.clone();
         tokio::spawn(async move {
@@ -601,7 +602,7 @@ impl Server {
             new_packet_receiver: rx,
             new_packet_sender: tx,
             #[cfg(feature = "q-block")]
-            qblock: Arc::new(QBlockServerState::new(QBlockConfig::default())),
+            qblock: Arc::new(QBlockServerState::new(Default::default())),
         }
     }
 
@@ -609,9 +610,9 @@ impl Server {
     /// Must be called before [`run`](Server::run). Preserves any previously-set
     /// `max_body_len` / `max_transfers` caps.
     #[cfg(feature = "q-block")]
-    pub fn set_qblock_config(&mut self, config: QBlockConfig) {
+    pub fn set_qblock_config(&mut self, config: impl Into<QBlockConfigSource>) {
         self.qblock = Arc::new(QBlockServerState::new_with(
-            config,
+            config.into(),
             self.qblock.max_body_len,
             self.qblock.max_transfers,
         ));
@@ -765,17 +766,18 @@ impl Server {
         respond: Arc<dyn Responder>,
     ) {
         request = handler.handle_request(request).await;
+        let config = qblock.config.get();
         // The receivers of a shared transmission all answer it: spread their
         // responses over the leisure so they don't collide (RFC 7252 §8.2).
         if let (Some(_), Some(size)) = (&request.response, group_size(&request.message)) {
-            let leisure = qblock.config.leisure(size);
+            let leisure = config.leisure(size);
             tokio::time::sleep(leisure.mul_f64(rand::random_range(0.0..=1.0))).await;
         }
         // Stream a large response via Q-Block2 if the client asked for it (or
         // `assume_peer_block_size` says it can take one). Runs before
         // `intercept_response` so the RFC 7959 BlockHandler never sees a
         // response the Q-Block path is fragmenting.
-        if qblock.maybe_serve(&request, respond.clone()).await {
+        if qblock.maybe_serve(&request, respond.clone(), config).await {
             return;
         }
         coap_state
@@ -836,9 +838,9 @@ impl Server {
         let config = match group_size(packet) {
             Some(_) => QBlockConfig {
                 non_max_retransmit: 0,
-                ..qblock.config.clone()
+                ..qblock.config.get()
             },
-            None => qblock.config.clone(),
+            None => qblock.config.get(),
         };
         tokio::spawn(async move {
             // 4.08 recovery requests echo the request token + Request-Tag.
@@ -913,7 +915,7 @@ pub mod test {
 
     use super::super::*;
     use super::*;
-    use coap_lite::{block_handler::BlockValue, CoapOption, RequestType};
+    use coap_lite::{CoapOption, RequestType, block_handler::BlockValue};
     use std::str;
     use std::time::Duration;
 
@@ -1457,7 +1459,7 @@ pub mod test {
     #[cfg(feature = "q-block")]
     #[tokio::test]
     async fn qblock2_large_response_over_real_server_with_loss() {
-        use crate::qblock::{drive_receive, BlockSink, QBlockConfig, QBlockReceiver};
+        use crate::qblock::{BlockSink, QBlockConfig, QBlockReceiver, drive_receive};
         use coap_lite::block_handler::BlockValue;
         use coap_lite::{MessageClass, MessageType, ResponseType};
         use std::collections::HashSet;
@@ -1654,7 +1656,11 @@ pub mod test {
                 addr: request.source.unwrap(),
             });
             let state = serve_state(Some(16));
-            assert!(state.maybe_serve(&request, respond).await);
+            assert!(
+                state
+                    .maybe_serve(&request, respond, state.config.get())
+                    .await
+            );
             assert_eq!(reassemble(&mut rx, 4, 0).await, body);
         }
 
@@ -1668,7 +1674,11 @@ pub mod test {
                 addr: request.source.unwrap(),
             });
             let state = serve_state(None);
-            assert!(!state.maybe_serve(&request, respond).await);
+            assert!(
+                !state
+                    .maybe_serve(&request, respond, state.config.get())
+                    .await
+            );
             assert!(rx.try_recv().is_err(), "nothing may be sent");
         }
 
@@ -1684,7 +1694,11 @@ pub mod test {
                 addr: request.source.unwrap(),
             });
             let state = serve_state(Some(16));
-            assert!(state.maybe_serve(&request, respond).await);
+            assert!(
+                state
+                    .maybe_serve(&request, respond, state.config.get())
+                    .await
+            );
             assert_eq!(reassemble(&mut rx, 2, 1).await, body);
         }
     }
@@ -1787,8 +1801,8 @@ pub mod test {
     mod qblock_dos_tests {
         use super::*;
         use crate::qblock::GROUP_OPTION;
-        use coap_lite::option_value::OptionValueU32;
         use coap_lite::MessageClass;
+        use coap_lite::option_value::OptionValueU32;
         use std::sync::Mutex;
 
         /// One serialized Q-Block1 request block PDU (16 B blocks, szx=0).

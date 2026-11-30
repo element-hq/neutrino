@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::Method;
-use coap::qblock::{BlockSink, GROUP_OPTION, SharedFirstBurst};
+use coap::qblock::{BlockSink, GROUP_OPTION, QBlockConfig, SharedFirstBurst};
 use coap_lite::option_value::OptionValueU32;
 use coap_lite::{CoapRequest, MessageType};
 use std::net::SocketAddr;
@@ -84,6 +84,12 @@ enum Arrival {
     Gathered,
     /// Its group already started.
     Late(WireRequest),
+}
+
+/// The request a group shares, with the Q-Block config it fits one burst of.
+struct GroupBurst {
+    coap_req: CoapRequest<SocketAddr>,
+    config: QBlockConfig,
 }
 
 /// The far ends of one member's [`SharedFirstBurst`].
@@ -188,7 +194,7 @@ impl LinkCoapWireClient {
         } else {
             None
         };
-        let Some(coap_req) = coap_req else {
+        let Some(GroupBurst { coap_req, config }) = coap_req else {
             ordinary.append(&mut group);
             for m in ordinary {
                 let _ = m.turn.send(Turn::Ordinary(m.req));
@@ -201,9 +207,7 @@ impl LinkCoapWireClient {
 
         let size = group.len();
         tracing::debug!(path = %end.key.1, size, "datagram wire: sending group request");
-        let deadline_extra = self.qblock.as_ref().map_or(Duration::ZERO, |q| {
-            q.leisure(u32::try_from(size).unwrap_or(u32::MAX))
-        });
+        let deadline_extra = config.leisure(u32::try_from(size).unwrap_or(u32::MAX));
         let client = self.client_for(group[0].req.dest.as_bytes()).await;
         let group_addr = group[0].group_addr.clone();
         let mut sharers = Vec::with_capacity(size);
@@ -244,7 +248,7 @@ impl LinkCoapWireClient {
                 hub: self.hub.clone(),
                 addr: group_addr,
             };
-            let result = client.send_first_burst(copy, &sink).await;
+            let result = client.send_first_burst(copy, &sink, config).await;
             for sharer in sharers {
                 let _ = sharer.sent.send(match &result {
                     Ok(()) => Ok(()),
@@ -258,7 +262,7 @@ impl LinkCoapWireClient {
 
     /// The CoAP request the group shares, built from its first member's `req`,
     /// or `None` when it can't go out as one burst.
-    fn group_request(&self, req: &WireRequest) -> Option<CoapRequest<SocketAddr>> {
+    fn group_request(&self, req: &WireRequest) -> Option<GroupBurst> {
         let mut req = req.clone();
         if let Some(codec) = &self.codec
             && let Err(e) = codec.encode_request(&mut req)
@@ -269,7 +273,8 @@ impl LinkCoapWireClient {
         let block = self
             .block1_size
             .unwrap_or(coap::client::UdpCoAPClient::MAX_PAYLOAD_BLOCK);
-        let burst = self.qblock.as_ref()?.max_payloads as usize;
+        let config = self.qblock.as_ref()?.get();
+        let burst = config.max_payloads as usize;
         if req.body.len() > block * burst {
             tracing::debug!(
                 body_len = req.body.len(),
@@ -279,7 +284,7 @@ impl LinkCoapWireClient {
         }
         let mut coap_req = message::build_request(&req);
         coap_req.message.set_token(self.next_token());
-        Some(coap_req)
+        Some(GroupBurst { coap_req, config })
     }
 
     async fn run_turn(&self, turn: oneshot::Receiver<Turn>) -> Result<WireResponse, WireError> {

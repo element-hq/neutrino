@@ -2,10 +2,10 @@
 use crate::dtls::{DtlsConnection, UdpDtlsConfig};
 use crate::request::RequestBuilder;
 use coap_lite::{
-    block_handler::{extending_splice, BlockValue},
-    error::HandlingError,
     CoapOption, CoapRequest, CoapResponse, MessageClass, MessageType, ObserveOption,
     Packet as Message, RequestType as Method, ResponseType,
+    block_handler::{BlockValue, extending_splice},
+    error::HandlingError,
 };
 use core::mem;
 
@@ -16,7 +16,7 @@ use regex::Regex;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{atomic::AtomicU16, Weak},
+    sync::{Weak, atomic::AtomicU16},
 };
 use std::{
     io::{Error, ErrorKind, Result as IoResult},
@@ -24,12 +24,13 @@ use std::{
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{
-    mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-    oneshot, Mutex,
+    Mutex,
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    oneshot,
 };
 use tokio::time::timeout;
 use tokio::{
-    net::{lookup_host, ToSocketAddrs, UdpSocket},
+    net::{ToSocketAddrs, UdpSocket, lookup_host},
     sync::RwLock,
 };
 use url::Url;
@@ -344,7 +345,7 @@ pub struct CoAPClient<T: ClientTransport> {
     message_id: Arc<AtomicU16>,
     /// Config for [`send_qblock`](CoAPClient::send_qblock) (RFC 9177) transfers.
     #[cfg(feature = "q-block")]
-    qblock_config: crate::qblock::QBlockConfig,
+    qblock_config: crate::qblock::QBlockConfigSource,
 }
 
 /// How a [`send_qblock`](CoAPClient::send_qblock) request's first transmission
@@ -636,7 +637,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             max_total_message_size: None,
             message_id: Arc::new(AtomicU16::new(message_id)),
             #[cfg(feature = "q-block")]
-            qblock_config: crate::qblock::QBlockConfig::default(),
+            qblock_config: Default::default(),
         }
     }
     /// Execute a single get request with a coap url
@@ -735,8 +736,8 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
     /// Sets the Q-Block (RFC 9177) configuration used by
     /// [`send_qblock`](CoAPClient::send_qblock).
     #[cfg(feature = "q-block")]
-    pub fn set_qblock_config(&mut self, config: crate::qblock::QBlockConfig) {
-        self.qblock_config = config;
+    pub fn set_qblock_config(&mut self, config: impl Into<crate::qblock::QBlockConfigSource>) {
+        self.qblock_config = config.into();
     }
 
     /// Sends `request` opting into a Q-Block2 (RFC 9177) response and returns the
@@ -759,8 +760,11 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
 
     /// Sends the first transmission of `request` into `sink`, prepared as
     /// [`send_qblock`](CoAPClient::send_qblock) prepares it: its single datagram,
-    /// or its burst of Q-Block1 blocks. A body larger than one burst is
-    /// `InvalidInput`.
+    /// or its burst of Q-Block1 blocks under `config`. A body larger than one
+    /// burst is `InvalidInput`.
+    ///
+    /// `config` replaces the client's own for this transmission, so a caller
+    /// can size the body and send the burst under one snapshot.
     ///
     /// The exchanges that share it are [`send_qblock_with`](CoAPClient::send_qblock_with)
     /// calls given `request`'s token.
@@ -769,8 +773,9 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
         &self,
         mut request: CoapRequest<SocketAddr>,
         sink: &S,
+        config: crate::qblock::QBlockConfig,
     ) -> IoResult<()> {
-        let burst = self.block1_size * self.qblock_config.max_payloads as usize;
+        let burst = self.block1_size * config.max_payloads as usize;
         if request.message.payload.len() > burst {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -778,7 +783,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             ));
         }
         self.tag_qblock(&mut request);
-        match self.split_qblock(&mut request)? {
+        match self.split_qblock(&mut request, config)? {
             QBlockTransmission::Datagram(pdu) => sink.send_block(pdu).await,
             QBlockTransmission::Burst(mut sender) => sender.drain_burst(sink).await.map(|_| ()),
         }
@@ -803,10 +808,11 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
         T: 'static,
     {
         use crate::qblock::{
-            drive_receive, drive_send, parse_missing_request, ClientTransportSink, QBlockReceiver,
+            ClientTransportSink, QBlockReceiver, drive_receive, drive_send, parse_missing_request,
         };
 
         let token = self.tag_qblock(&mut request);
+        let config = self.qblock_config.get();
 
         // Receive every packet for this token via the synchronizer, demuxing the
         // three reply shapes: Q-Block2 response blocks (-> pdu_rx, reassembled
@@ -886,10 +892,9 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
                 request.message.payload.clear();
                 (true, None)
             }
-            None => match self.split_qblock(&mut request) {
+            None => match self.split_qblock(&mut request, config.clone()) {
                 Ok(QBlockTransmission::Burst(sender)) => {
-                    let linger = self.qblock_config.non_receive_timeout
-                        * (self.qblock_config.non_max_retransmit + 2);
+                    let linger = config.recovery_linger();
                     // Drive the request send (incl. 4.08 recovery) in the
                     // background; we return once the response is reassembled below.
                     let send_sink = ClientTransportSink(self.transport.transport.clone());
@@ -914,7 +919,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             CoapOption::QBlock2,
             request.message.clone(),
             self.max_total_message_size.unwrap_or(usize::MAX),
-            self.qblock_config.clone(),
+            config,
         )
         .with_deadline_extra(deadline_extra);
         if whole_request_sent {
@@ -989,7 +994,11 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
     /// when its body fits one block, else a Q-Block1 sender over the body. The
     /// body stays in `request` only in the single-datagram case.
     #[cfg(feature = "q-block")]
-    fn split_qblock(&self, request: &mut CoapRequest<SocketAddr>) -> IoResult<QBlockTransmission> {
+    fn split_qblock(
+        &self,
+        request: &mut CoapRequest<SocketAddr>,
+        config: crate::qblock::QBlockConfig,
+    ) -> IoResult<QBlockTransmission> {
         use crate::qblock::{QBlockSender, TransferKind};
 
         let block_size = self.block1_size;
@@ -1018,7 +1027,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             body.into(),
             szx,
             TransferKind::Non,
-            self.qblock_config.clone(),
+            config,
             seed,
         ))))
     }
@@ -1142,7 +1151,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "observe registration packet must have observe flag set to register",
-                ))
+                ));
             }
         }
         // Bypass the first layer of "do_request_response_for_packet" to prevent the
@@ -3168,7 +3177,7 @@ mod test {
 
                 let sink = VecSink::default();
                 client
-                    .send_first_burst(request(body_len), &sink)
+                    .send_first_burst(request(body_len), &sink, QBlockConfig::default())
                     .await
                     .unwrap();
                 assert_eq!(*sink.0.lock().unwrap(), *sent.lock().unwrap());
@@ -3176,7 +3185,11 @@ mod test {
 
             let (client, _sent, _inject) = scripted_client();
             let err = client
-                .send_first_burst(request(64 * 10 + 1), &VecSink::default())
+                .send_first_burst(
+                    request(64 * 10 + 1),
+                    &VecSink::default(),
+                    QBlockConfig::default(),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);

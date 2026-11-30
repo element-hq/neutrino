@@ -55,6 +55,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use coap::Server;
 use coap::client::CoAPClient;
+use coap::qblock::QBlockConfigSource;
 use coap::server::{Listener, Responder, TransportRequestSender};
 use coap_lite::{BlockHandlerConfig, CoapRequest, MessageClass, Packet};
 use tokio::sync::{Mutex, mpsc};
@@ -220,6 +221,9 @@ pub trait DatagramLink: Send + Sync {
     /// The wire-level link facts CoAP framing is derived from — see
     /// [`LinkProfile`]. Defaults to [`LinkProfile::default`]. Decorators MUST
     /// delegate to the wrapped link, or they mask its declared facts.
+    ///
+    /// `pacing` may change while the link runs: it is re-read as each Q-Block
+    /// transfer starts. The other facts are read once, at startup.
     fn profile(&self) -> LinkProfile {
         LinkProfile::default()
     }
@@ -563,8 +567,10 @@ pub struct LinkCoapWireClient {
     /// after. `None` = no transformation.
     pub(super) codec: Option<Arc<dyn LinkCodec>>,
     pub(super) block1_size: Option<usize>,
-    pub(super) qblock: Option<coap::qblock::QBlockConfig>,
-    request_timeout: Duration,
+    pub(super) qblock: Option<QBlockConfigSource>,
+    /// A fixed whole-exchange timeout. `None` derives it per request from the
+    /// current Q-Block config.
+    request_timeout: Option<Duration>,
     max_body_bytes: usize,
     /// Per-node client pool. Each `CoAPClient` owns one inbox registration and
     /// spawns one coap-rs receive task; pooling reuses it across requests to a
@@ -583,7 +589,7 @@ impl LinkCoapWireClient {
             hub,
             block1_size,
             qblock: None,
-            request_timeout: crate::REQUEST_TIMEOUT,
+            request_timeout: None,
             max_body_bytes: MAX_WIRE_BODY_BYTES,
             pool: Mutex::new(HashMap::new()),
             token_counter: AtomicU32::new(random_token_seed()),
@@ -591,22 +597,27 @@ impl LinkCoapWireClient {
         }
     }
 
-    /// Q-Block (RFC 9177) NON-mode client. Grows `request_timeout` to cover the
-    /// recovery linger exactly as [`super::CoapWireClient::with_qblock`] does, so
-    /// a long tuning is not killed mid-recovery.
+    /// Q-Block (RFC 9177) NON-mode client. Grows the request timeout to cover
+    /// the recovery linger exactly as [`super::CoapWireClient::with_qblock`]
+    /// does, so a long tuning is not killed mid-recovery.
     pub fn with_qblock(
         hub: Arc<Hub>,
         block1_size: Option<usize>,
-        qblock: coap::qblock::QBlockConfig,
+        qblock: impl Into<QBlockConfigSource>,
     ) -> Self {
-        let rounds = qblock.non_max_retransmit.saturating_add(2);
-        let linger = qblock.non_receive_timeout.saturating_mul(rounds);
-        let request_timeout = crate::REQUEST_TIMEOUT.max(linger.saturating_mul(2));
         Self {
-            qblock: Some(qblock),
-            request_timeout,
+            qblock: Some(qblock.into()),
             ..Self::new(hub, block1_size)
         }
+    }
+
+    /// The whole-exchange timeout for a request starting now.
+    fn request_timeout_now(&self) -> Duration {
+        self.request_timeout.unwrap_or_else(|| {
+            self.qblock.as_ref().map_or(crate::REQUEST_TIMEOUT, |q| {
+                super::qblock_request_timeout(&q.get())
+            })
+        })
     }
 
     pub(super) fn next_token(&self) -> Vec<u8> {
@@ -695,7 +706,7 @@ impl LinkCoapWireClient {
             self.qblock.is_some(),
             None,
             self.max_body_bytes,
-            self.request_timeout,
+            self.request_timeout_now(),
         )
         .await;
         self.finish(&req.dest, result).await
@@ -717,7 +728,7 @@ impl LinkCoapWireClient {
             true,
             Some(shared),
             self.max_body_bytes,
-            self.request_timeout,
+            self.request_timeout_now(),
         )
         .await;
         self.finish(dest, result).await
@@ -790,7 +801,7 @@ pub struct LinkCoapWireServer {
     hub: Arc<Hub>,
     max_message_size: Option<usize>,
     max_body_bytes: usize,
-    qblock: Option<coap::qblock::QBlockConfig>,
+    qblock: Option<QBlockConfigSource>,
 }
 
 impl LinkCoapWireServer {
@@ -804,9 +815,9 @@ impl LinkCoapWireServer {
     }
 
     /// Q-Block (RFC 9177) NON-mode server.
-    pub fn with_qblock(hub: Arc<Hub>, qblock: coap::qblock::QBlockConfig) -> Self {
+    pub fn with_qblock(hub: Arc<Hub>, qblock: impl Into<QBlockConfigSource>) -> Self {
         Self {
-            qblock: Some(qblock),
+            qblock: Some(qblock.into()),
             ..Self::new(hub, None)
         }
     }
@@ -1164,7 +1175,7 @@ mod tests {
     async fn qblock_long_federation_request_overflows_default_1024_block() {
         let qcfg = qblock_cfg(None);
         let (mut client, token, handle) = rig(Some(qcfg.clone()), Some(qcfg), None, None).await;
-        client.request_timeout = std::time::Duration::from_secs(3);
+        client.request_timeout = Some(std::time::Duration::from_secs(3));
         let body: Vec<u8> = (0..1141).map(|i| (i % 251) as u8).collect();
         let result = client
             .send(WireRequest {
@@ -1355,7 +1366,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let mut client = LinkCoapWireClient::new(hub_a, None);
-        client.request_timeout = Duration::from_secs(2);
+        client.request_timeout = Some(Duration::from_secs(2));
         let resp = client
             .send(WireRequest {
                 dest: ADDR_B.to_owned(),
@@ -1840,7 +1851,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_first_sends_to_one_node_all_succeed() {
         let (mut client, token, handle) = rig(None, None, None, None).await;
-        client.request_timeout = Duration::from_secs(5);
+        client.request_timeout = Some(Duration::from_secs(5));
         let client = Arc::new(client);
         let mut tasks = Vec::new();
         for i in 0u8..16 {

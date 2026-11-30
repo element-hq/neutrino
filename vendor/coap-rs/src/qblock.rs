@@ -20,7 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use coap_lite::block_handler::BlockValue;
 use coap_lite::option_value::{OptionValueU16, OptionValueU32};
-use coap_lite::qblock::{missing_blocks, RangeSet};
+use coap_lite::qblock::{RangeSet, missing_blocks};
 use coap_lite::{CoapOption, ContentFormat, MessageClass, MessageType, Packet, ResponseType};
 use log::debug;
 use tokio::sync::{mpsc, oneshot};
@@ -115,6 +115,12 @@ impl QBlockConfig {
                 .min(MAX_LEISURE)
         })
     }
+
+    /// How long a NON transfer keeps recovering after its burst.
+    pub fn recovery_linger(&self) -> Duration {
+        self.non_receive_timeout
+            .saturating_mul(self.non_max_retransmit.saturating_add(2))
+    }
 }
 
 impl Default for QBlockConfig {
@@ -131,6 +137,41 @@ impl Default for QBlockConfig {
             assume_peer_block_size: None,
             response_slot: None,
         }
+    }
+}
+
+/// Where a client or server reads its [`QBlockConfig`]. Read once per
+/// transfer, so a link whose pacing changes at runtime retunes the transfers
+/// that start afterwards while those in flight keep the timing they began with.
+#[derive(Clone)]
+pub struct QBlockConfigSource(Arc<dyn Fn() -> QBlockConfig + Send + Sync>);
+
+impl QBlockConfigSource {
+    pub fn new(source: impl Fn() -> QBlockConfig + Send + Sync + 'static) -> Self {
+        Self(Arc::new(source))
+    }
+
+    /// The config a transfer starting now uses.
+    pub fn get(&self) -> QBlockConfig {
+        (self.0)()
+    }
+}
+
+impl From<QBlockConfig> for QBlockConfigSource {
+    fn from(config: QBlockConfig) -> Self {
+        Self::new(move || config.clone())
+    }
+}
+
+impl Default for QBlockConfigSource {
+    fn default() -> Self {
+        QBlockConfig::default().into()
+    }
+}
+
+impl std::fmt::Debug for QBlockConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QBlockConfigSource").finish_non_exhaustive()
     }
 }
 
@@ -1437,7 +1478,7 @@ mod tests {
         }
 
         let base = Duration::from_secs(4); // NON_RECEIVE_TIMEOUT
-                                           // Too early on the first round.
+        // Too early on the first round.
         assert_eq!(
             rx.poll_recovery(Duration::from_secs(3)),
             RecoveryOutcome::Wait(Duration::from_secs(1))
