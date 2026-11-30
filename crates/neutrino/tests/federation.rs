@@ -191,10 +191,20 @@ async fn smoke_concurrent_name_resolution() {
     h.cut(0, 2);
     h.cut(1, 2);
 
-    // Two conflicting names. The ~5ms gap guarantees server 1's event carries the
-    // strictly-later `origin_server_ts`, so state-res must pick it.
+    // Two conflicting names. Server 1's must carry the strictly-later
+    // `origin_server_ts` (wall-clock ms) so state-res picks it: wait for the
+    // clock to leave the millisecond in which server 0's write returned.
     assert!(matches!(h.set_name(0, &room, "HS1").await, 200..=299));
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let hs1_returned = now_ms();
+    while now_ms() <= hs1_returned {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     assert!(matches!(h.set_name(1, &room, "HS2").await, 200..=299));
 
     // Heal 1–2 first: server 2 learns HS2 (and backfills the losing HS1).

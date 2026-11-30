@@ -134,7 +134,6 @@ async fn signed_federation_join_message_and_backfill_converge() {
         map.insert(b.server_name.clone(), key_b);
     }
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. A creates a public room and seeds history B will have to backfill —
@@ -279,7 +278,6 @@ async fn signed_federation_rejects_join_when_signer_key_unknown() {
         map.insert(a.server_name.clone(), key_a);
     }
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // A creates a public room B will try to join.
@@ -438,7 +436,6 @@ async fn signed_invite_requires_invitee_co_signature() {
         map.insert(good_name.clone(), good_key.expect("good stub co-signs"));
     }
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // R's local user creates a room to invite remote users into.

@@ -595,6 +595,66 @@ impl WireServer for CoapWireServer {
     }
 }
 
+/// Waits until a server has bound the UDP `addr`, after which datagrams sent to
+/// it queue rather than bounce. Probes by binding `addr` itself, so the probe
+/// must not race the server's bind: callers run on the current-thread runtime,
+/// where the server task cannot run between the probe's bind and drop.
+#[cfg(test)]
+pub(crate) async fn wait_until_bound(addr: std::net::SocketAddr) {
+    debug_assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread,
+    );
+    let bound = async {
+        loop {
+            match std::net::UdpSocket::bind(addr) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return,
+                Err(e) => panic!("probe bind {addr}: {e}"),
+                Ok(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), bound)
+        .await
+        .unwrap_or_else(|_| panic!("nothing bound {addr} within 5s"));
+}
+
+/// Test handler that echoes the body, and the decoded path as a forwardable
+/// header.
+#[cfg(test)]
+struct EchoHandler;
+
+#[cfg(test)]
+#[async_trait]
+impl WireHandler for EchoHandler {
+    async fn handle(&self, req: WireRequest) -> WireResponse {
+        WireResponse {
+            status: 200,
+            headers: vec![("x-matrix-seen-path".to_owned(), req.path.into_bytes())],
+            body: req.body,
+            ..Default::default()
+        }
+    }
+}
+
+/// Test handler that echoes the body verbatim.
+#[cfg(test)]
+struct BodyEcho;
+
+#[cfg(test)]
+#[async_trait]
+impl WireHandler for BodyEcho {
+    async fn handle(&self, req: WireRequest) -> WireResponse {
+        WireResponse {
+            status: 200,
+            headers: vec![],
+            body: req.body,
+            ..Default::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod smoke_tests {
     use coap::Server;
@@ -624,7 +684,6 @@ mod smoke_tests {
                 .await
                 .ok();
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let client = UdpCoAPClient::new(addr).await.expect("client");
         let mut req: CoapRequest<SocketAddr> = CoapRequest::new();
@@ -679,7 +738,6 @@ mod client_tests {
                 .await
                 .ok();
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let client = CoapWireClient::new();
         let resp = client
@@ -722,7 +780,6 @@ mod client_tests {
                 .await
                 .ok();
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let client = CoapWireClient::new();
         let resp = client
@@ -764,27 +821,11 @@ mod client_tests {
 #[cfg(test)]
 mod server_tests {
     use super::*;
-    use crate::transport::{WireClient, WireHandler, WireRequest, WireResponse};
+    use crate::transport::{WireClient, WireRequest};
     use axum::http::Method;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
-
-    struct EchoHandler;
-
-    #[async_trait]
-    impl WireHandler for EchoHandler {
-        async fn handle(&self, req: WireRequest) -> WireResponse {
-            // Echo the decoded path (as a forwardable header) + body so we can
-            // assert the server mapped them.
-            WireResponse {
-                status: 200,
-                headers: vec![("x-matrix-seen-path".to_owned(), req.path.into_bytes())],
-                body: req.body,
-                ..Default::default()
-            }
-        }
-    }
 
     #[tokio::test]
     async fn server_dispatches_to_handler_and_client_round_trips() {
@@ -797,7 +838,7 @@ mod server_tests {
         let server = CoapWireServer::new(addr);
         let handle =
             tokio::spawn(async move { server.serve(Arc::new(EchoHandler), server_token).await });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         let client = CoapWireClient::new();
         let resp = client
@@ -878,7 +919,7 @@ mod blockwise_tests {
                 .serve(Arc::new(BigEcho), server_token)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         // 8 KiB request -> 512 KiB response, both far over one datagram.
         let req_body = vec![0xABu8; 8 * 1024];
@@ -913,21 +954,7 @@ mod blockwise_tests {
     // A configured small Block1 size must still round-trip a request body many
     // times larger than one block — forcing ~16 Block1 chunks at 64 B and proving
     // the `set_block1_size` tuning is applied and correct under tiny packets (the
-    // low-bandwidth-link case). Echoes the body back 1:1.
-    struct PlainEcho;
-
-    #[async_trait]
-    impl WireHandler for PlainEcho {
-        async fn handle(&self, req: WireRequest) -> WireResponse {
-            WireResponse {
-                status: 200,
-                headers: vec![],
-                body: req.body,
-                ..Default::default()
-            }
-        }
-    }
-
+    // low-bandwidth-link case).
     #[tokio::test]
     async fn small_block1_size_chunks_request_and_round_trips() {
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -938,10 +965,10 @@ mod blockwise_tests {
         let server_token = token.clone();
         let handle = tokio::spawn(async move {
             CoapWireServer::new(addr)
-                .serve(Arc::new(PlainEcho), server_token)
+                .serve(Arc::new(BodyEcho), server_token)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         // 1 KiB body with a 64 B Block1 cap -> ~16 request blocks.
         let req_body: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
@@ -989,10 +1016,10 @@ mod blockwise_tests {
         // 256 B total-message budget -> Block2 response fragments well under it.
         let handle = tokio::spawn(async move {
             CoapWireServer::with_max_message_size(addr, Some(256))
-                .serve(Arc::new(PlainEcho), server_token)
+                .serve(Arc::new(BodyEcho), server_token)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         // 2 KiB body. Block1 at 128 B payload leaves headroom under the 256 B
         // budget for CoAP option overhead, so inbound is not down-negotiated.
@@ -1070,7 +1097,7 @@ mod cap_tests {
                 .serve(Arc::new(SpyEcho(handler_ran)), server_token)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         let client = CoapWireClient::new();
         let resp = client
@@ -1119,7 +1146,7 @@ mod cap_tests {
                 )
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         let client = CoapWireClient::with_max_body_bytes(8); // cap below 100
         let err = client
@@ -1195,7 +1222,7 @@ mod cap_tests {
                 )
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         // 512 B Block1 over a 64 B budget; a short timeout so a (regressed) hang
         // fails fast rather than waiting the full default.
@@ -1294,27 +1321,11 @@ mod dispatch_tests {
 #[cfg(test)]
 mod concurrency_tests {
     use super::*;
-    use crate::transport::{WireClient, WireHandler, WireRequest, WireResponse};
+    use crate::transport::{WireClient, WireRequest};
     use axum::http::Method;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
-
-    // Echoes the request body verbatim, so each concurrent caller's response is
-    // identifiable by its own (distinct) body.
-    struct BodyEcho;
-
-    #[async_trait]
-    impl WireHandler for BodyEcho {
-        async fn handle(&self, req: WireRequest) -> WireResponse {
-            WireResponse {
-                status: 200,
-                headers: vec![],
-                body: req.body,
-                ..Default::default()
-            }
-        }
-    }
 
     // Many overlapping `send`s through one (shared, `Arc`-cloned) client must each
     // receive *their own* response, never another in-flight request's. They share
@@ -1335,7 +1346,7 @@ mod concurrency_tests {
                 .serve(Arc::new(BodyEcho), server_token)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         let client = Arc::new(CoapWireClient::new());
         let mut handles = Vec::new();
@@ -1377,7 +1388,7 @@ mod concurrency_tests {
 #[cfg(test)]
 mod loss_tests {
     use super::*;
-    use crate::transport::{WireClient, WireHandler, WireRequest, WireResponse};
+    use crate::transport::{WireClient, WireRequest};
     use axum::http::Method;
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -1385,20 +1396,6 @@ mod loss_tests {
     use std::time::Duration;
     use tokio::net::UdpSocket;
     use tokio_util::sync::CancellationToken;
-
-    struct PlainEcho;
-
-    #[async_trait]
-    impl WireHandler for PlainEcho {
-        async fn handle(&self, req: WireRequest) -> WireResponse {
-            WireResponse {
-                status: 200,
-                headers: vec![],
-                body: req.body,
-                ..Default::default()
-            }
-        }
-    }
 
     // A deterministic lossy UDP relay sitting between the client and `server`. It
     // forwards datagrams both ways but silently drops the client→server datagrams
@@ -1453,7 +1450,7 @@ mod loss_tests {
         let server_token = token.clone();
         tokio::spawn(async move {
             CoapWireServer::new(server_addr)
-                .serve(Arc::new(PlainEcho), server_token)
+                .serve(Arc::new(BodyEcho), server_token)
                 .await
         });
 
@@ -1471,7 +1468,7 @@ mod loss_tests {
             relay_token,
         ));
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_until_bound(server_addr).await;
         (front_addr, token)
     }
 
@@ -1551,7 +1548,7 @@ mod loss_tests {
         let server_token = token.clone();
         tokio::spawn(async move {
             CoapWireServer::with_qblock(server_addr, server_qcfg)
-                .serve(Arc::new(PlainEcho), server_token)
+                .serve(Arc::new(BodyEcho), server_token)
                 .await
         });
 
@@ -1572,7 +1569,7 @@ mod loss_tests {
             relay_token,
         ));
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_until_bound(server_addr).await;
         (front_addr, token, dropped)
     }
 
@@ -1759,7 +1756,6 @@ mod qblock_client_tests {
                 .await
                 .ok();
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let client = CoapWireClient::with_qblock(None, coap::qblock::QBlockConfig::default());
         let resp = client
@@ -1816,7 +1812,6 @@ mod qblock_client_tests {
                 .await
                 .ok();
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         // 64 B blocks, 256 B cap; the server echoes a 2 KiB body, so the
         // Q-Block2 response spans ~32 blocks and the cap trips long before the
@@ -1914,25 +1909,11 @@ mod qblock_client_tests {
 #[cfg(test)]
 mod qblock_server_tests {
     use super::*;
-    use crate::transport::{WireClient, WireHandler, WireRequest, WireResponse};
+    use crate::transport::{WireClient, WireRequest};
     use axum::http::Method;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
-
-    struct PlainEcho;
-
-    #[async_trait]
-    impl WireHandler for PlainEcho {
-        async fn handle(&self, req: WireRequest) -> WireResponse {
-            WireResponse {
-                status: 200,
-                headers: vec![("x-matrix-seen-path".to_owned(), req.path.into_bytes())],
-                body: req.body,
-                ..Default::default()
-            }
-        }
-    }
 
     // A Q-Block server reassembles the request and routes it to our handler, and
     // the handler's response returns to the Q-Block client — the small-body path
@@ -1947,8 +1928,8 @@ mod qblock_server_tests {
         let server_token = token.clone();
         let server = CoapWireServer::with_qblock(addr, coap::qblock::QBlockConfig::default());
         let handle =
-            tokio::spawn(async move { server.serve(Arc::new(PlainEcho), server_token).await });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::spawn(async move { server.serve(Arc::new(EchoHandler), server_token).await });
+        wait_until_bound(addr).await;
 
         let client = CoapWireClient::with_qblock(None, coap::qblock::QBlockConfig::default());
         let resp = client
@@ -2004,10 +1985,10 @@ mod qblock_server_tests {
                     ..Default::default()
                 },
             )
-            .serve(Arc::new(PlainEcho), server_token)
+            .serve(Arc::new(EchoHandler), server_token)
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         // 4 KiB body with a 128 B Q-Block block -> ~32 blocks each way.
         let req_body: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
@@ -2053,25 +2034,11 @@ mod feature_gate_tests {
 #[cfg(test)]
 mod qblock_concurrency_tests {
     use super::*;
-    use crate::transport::{WireClient, WireHandler, WireRequest, WireResponse};
+    use crate::transport::{WireClient, WireRequest};
     use axum::http::Method;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
-
-    struct BodyEcho;
-
-    #[async_trait]
-    impl WireHandler for BodyEcho {
-        async fn handle(&self, req: WireRequest) -> WireResponse {
-            WireResponse {
-                status: 200,
-                headers: vec![],
-                body: req.body,
-                ..Default::default()
-            }
-        }
-    }
 
     // Overlapping send_qblock calls through one pooled client must each receive
     // their own response. Q-Block adds background drive tasks + Request-Tag demux
@@ -2092,7 +2059,7 @@ mod qblock_concurrency_tests {
                 .serve(Arc::new(BodyEcho), server_token)
                 .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_bound(addr).await;
 
         // 64 B blocks so the bodies below (256–496 B) are each ≥4 blocks → genuine
         // multi-block Q-Block1 up + Q-Block2 down, concurrently, through one client.

@@ -5,44 +5,14 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use neutrino_ctl::Config;
-use neutrino_http::router;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-fn config() -> Config {
-    Config {
-        server_name: "example.org".to_string(),
-        bind_addr: "127.0.0.1:0".to_string(),
-        localpart: "alice".to_string(),
-        ..Default::default()
-    }
-}
-
-/// Build a router over a throwaway storage directory the test owns. The
-/// returned `TempDir` MUST be held for the lifetime of the router — dropping
-/// it deletes the database directory.
-async fn test_router() -> (axum::Router, tempfile::TempDir) {
-    let tmp = tempfile::TempDir::new().expect("create storage tempdir");
-    let mut cfg = config();
-    cfg.storage_dir = tmp.path().to_path_buf();
-    let store = std::sync::Arc::new(
-        neutrino_store_sqlite::SqliteStore::open_in_dir(&cfg.storage_dir)
-            .await
-            .expect("open store"),
-    );
-    let app = router(cfg, store).await.expect("router");
-    (app, tmp)
-}
+mod common;
+use common::{config, test_router};
 
 async fn post(app: &axum::Router, path: &str, body: &Value) -> StatusCode {
-    let req = Request::builder()
-        .method("POST")
-        .uri(path)
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap();
-    app.clone().oneshot(req).await.unwrap().status()
+    common::post(app, path, body).await.0
 }
 
 const UPLOAD: &str = "/_matrix/client/v3/keys/upload";

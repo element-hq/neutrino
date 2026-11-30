@@ -9,7 +9,6 @@ use ruma::api::client::sync::sync_events::msc4186::{Request, request};
 use ruma::events::StateEventType;
 use ruma::{OwnedRoomId, RoomId, UInt, UserId, room_id, user_id};
 use serde_json::Value;
-use tempfile::TempDir;
 
 use super::conn::ConnKey;
 use super::{SyncError, SyncState, handle};
@@ -28,11 +27,11 @@ fn backstop_sits_above_long_poll_cap() {
     assert!(super::BACKSTOP_TIMEOUT > super::MAX_LONG_POLL_TIMEOUT);
 }
 
-/// Wait until a spawned long-poll on `(user_id, conn_id)` has subscribed to
+/// Wait until a long-poll on `(user_id, conn_id)` has subscribed to
 /// its cancel signal and is in (or about to enter) its idle wait.
 ///
 /// Deterministic alternative to `tokio::time::sleep(50ms)` for the cancel
-/// tests. The signal we observe is `cancel_gen.receiver_count() > 0`:
+/// and wake tests. The signal we observe is `cancel_gen.receiver_count() > 0`:
 /// `super::handle` calls `entry.subscribe_cancel()` synchronously after
 /// resolving the entry, so the receiver count bumps to 1 before the task
 /// hits any `.await` that could yield indefinitely. Once we see > 0, the
@@ -76,15 +75,7 @@ async fn wait_for_in_flight_cancel_sub<S>(
 // that auto-deletes on drop.
 // -----------------------------------------------------------------------------
 
-/// Open a fresh file-backed `SqliteStore`. The returned `TempDir` must be
-/// kept alive for the test's lifetime — its `Drop` removes the underlying file.
-pub(super) async fn fresh_store() -> (Arc<SqliteStore>, TempDir) {
-    let tmp = TempDir::new().expect("create tempfile");
-    let store = SqliteStore::open_in_dir(tmp.path())
-        .await
-        .expect("open SqliteStore on tempfile");
-    (Arc::new(store), tmp)
-}
+pub(super) use crate::test_support::fresh_store;
 
 /// Build a `Event` whose JSON field is exactly the caller-supplied
 /// `Value`. Lower-level helper — most tests want `make_event` (which
@@ -1916,10 +1907,11 @@ async fn long_poll_wakes_on_new_event() {
     let resp1 = handle(&state_arc, user, req1).await.unwrap().response;
 
     let store_for_task = store.clone();
+    let state_for_task = state_arc.clone();
     let waker_user = user.to_owned();
     let waker_room = room.to_owned();
     let waker = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_in_flight_cancel_sub(&state_for_task, &waker_user, None).await;
         seed(
             &store_for_task,
             &make_event(
@@ -1944,11 +1936,11 @@ async fn long_poll_wakes_on_new_event() {
     let elapsed = start.elapsed();
     waker.await.unwrap();
 
-    // The event arrives ~50ms in; a working notify wakes the poll near-
-    // immediately. The ceiling sits far above that wake latency (so CPU-load
-    // drift can't cross it) yet well below the 2s timeout — a broken notify
-    // would only return at the timeout (~2000ms), so this still catches the
-    // regression. Mirrors `long_poll_wakes_on_concurrent_put_event`.
+    // The event arrives once the poll is in flight; a working notify wakes
+    // the poll near-immediately. The ceiling sits far above that wake latency
+    // (so CPU-load drift can't cross it) yet well below the 2s timeout — a
+    // broken notify would only return at the timeout (~2000ms), so this still
+    // catches the regression. Mirrors `long_poll_wakes_on_concurrent_put_event`.
     assert!(
         elapsed < std::time::Duration::from_millis(1500),
         "should wake on the event well before the 2s timeout, got {elapsed:?}"
@@ -1984,13 +1976,14 @@ async fn long_poll_wakes_on_oob_invite() {
     let resp1 = handle(&state_arc, user, req1).await.unwrap().response;
     assert!(resp1.rooms.is_empty(), "no rooms before the invite arrives");
 
-    // Federation delivers the invite ~50ms into the long-poll.
+    // Federation delivers the invite once the long-poll is in flight.
     let store_for_task = store.clone();
     let waker_user = user.to_owned();
     let waker_room = room.to_owned();
     let waker_inviter = inviter.to_owned();
+    let state_for_task = state_arc.clone();
     let waker = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_in_flight_cancel_sub(&state_for_task, &waker_user, None).await;
         let invite = oob_invite_event(&waker_room, &waker_user, &waker_inviter, "Remote Room", 200);
         store_for_task
             .put_oob_membership(
@@ -2014,7 +2007,7 @@ async fn long_poll_wakes_on_oob_invite() {
     let elapsed = start.elapsed();
     waker.await.unwrap();
 
-    // A working notify wakes the poll near-immediately after the ~50ms invite.
+    // A working notify wakes the poll near-immediately after the invite.
     // A broken notify would only return at the 2s timeout — same ceiling
     // rationale as `long_poll_wakes_on_new_event`.
     assert!(
@@ -3413,8 +3406,9 @@ async fn long_poll_wakes_on_a_delivery_mark() {
     let store_for_task = store.clone();
     let mark_event = event_id.clone();
     let room_owned = room.to_owned();
+    let state_for_task = state.clone();
     let waker = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_in_flight_cancel_sub(&state_for_task, alice, None).await;
         store_for_task
             .record_delivery(
                 ruma::server_name!("peer.test"),
@@ -3612,7 +3606,7 @@ async fn profiles_changes_are_incremental_and_wake_the_long_poll() {
     let waker = tokio::spawn({
         let state = state.clone();
         async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            wait_for_in_flight_cancel_sub(&state, alice, None).await;
             set_status(&state, &[]);
         }
     });

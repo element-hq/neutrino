@@ -92,32 +92,23 @@ pub(crate) async fn handle<S: Store>(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use neutrino_event::Event;
     use neutrino_event::event_id::base_version_event_id;
     use neutrino_store::{Membership, OobMembershipStore};
-    use neutrino_store_sqlite::SqliteStore;
+
     use ruma::{RoomId, UserId, room_id, user_id};
     use serde_json::{Value, json};
-    use tempfile::TempDir;
 
     use crate::legacy_sync::translate::{
         parse_legacy_query, synthesize_v5_request, translate_response,
     };
     use crate::sliding_sync::{self, SyncState};
+    use crate::test_support::fresh_store;
 
     /// A shutdown token that never fires — for tests exercising non-shutdown paths.
     fn no_shutdown() -> tokio_util::sync::CancellationToken {
         tokio_util::sync::CancellationToken::new()
-    }
-
-    async fn fresh_store() -> (Arc<SqliteStore>, TempDir) {
-        let tmp = TempDir::new().expect("create tempfile");
-        let store = SqliteStore::open_in_dir(tmp.path())
-            .await
-            .expect("open store");
-        (Arc::new(store), tmp)
     }
 
     /// An out-of-band invite `m.room.member` event (with stripped

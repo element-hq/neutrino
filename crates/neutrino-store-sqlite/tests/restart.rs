@@ -10,8 +10,8 @@
 
 mod common;
 
+use std::future::Future;
 use std::str::FromStr;
-use std::time::Duration;
 
 use neutrino_event::ROOM_VERSION_ID;
 use neutrino_store::{
@@ -23,25 +23,25 @@ use tempfile::TempDir;
 
 use common::{ALICE_ROOM_ID, ALICE_USER_ID, create_event, member_join, message, name_event};
 
-/// Wait for `deadpool-sync` to actually close the previous store's
-/// connections before reopening the same path.
+/// Run `process` on a runtime of its own, shut down before this returns.
 ///
 /// `SyncWrapper::Drop` fires `sqlite3_close` onto tokio's blocking pool via
-/// `spawn_blocking_background` — no `JoinHandle`, so we can't `await` it.
-/// On a constrained runtime (current-thread tokio, low core count) the
-/// immediate reopen can race against the still-running close on the same
-/// path and stall inside SQLite's WAL recovery, surfacing as an indefinite
-/// test hang. Forcing a blocking-pool round-trip + a brief sleep gives the
-/// queued close tasks time to release POSIX SHM locks before the reopen's
-/// `Connection::open` competes for them. Same race the 2026-05-21 schema
-/// tests hit; they sidestepped it by moving their raw `Connection::open`
-/// calls into `spawn_blocking` (which by happenstance bridged the same
-/// gap). This helper is the explicit, documented version of that bridge.
-async fn settle_close_race() {
-    tokio::task::spawn_blocking(|| {})
-        .await
-        .expect("blocking-pool round-trip");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+/// `spawn_blocking_background` — no `JoinHandle`, so we can't `await` it. A
+/// reopen racing those closes on the same path can stall inside SQLite's WAL
+/// recovery, surfacing as an indefinite test hang. Dropping a runtime joins its
+/// blocking pool, so every connection `process` opened is closed on return.
+async fn in_own_runtime<T: Send + 'static>(process: impl Future<Output = T> + Send + 'static) -> T {
+    tokio::task::spawn_blocking(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let out = rt.block_on(process);
+        drop(rt);
+        out
+    })
+    .await
+    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
 /// Comprehensive restart-survival test: populate every durable trait
@@ -71,8 +71,11 @@ async fn restart_preserves_all_state() {
     let msg_id = msg_ev.event_id.clone();
 
     // ---- Process 1: populate every durable surface. ----
-    let final_pos = {
-        let s = SqliteStore::open_in_dir(path).await.expect("first open");
+    let first_dir = path.to_owned();
+    let final_pos = in_own_runtime(async move {
+        let s = SqliteStore::open_in_dir(&first_dir)
+            .await
+            .expect("first open");
 
         // create_room writes the create event + one initial member event.
         s.create_room(&create_ev, &[member_ev])
@@ -106,10 +109,10 @@ async fn restart_preserves_all_state() {
             "expected 4 events committed (create + member + name + message)"
         );
         pos
-    };
+    })
+    .await;
 
     // ---- Process 2: reopen and verify. ----
-    settle_close_race().await;
     let s = SqliteStore::open_in_dir(path).await.expect("reopen");
 
     // Watch must seed from MAX(stream_pos) — the durability contract
@@ -203,11 +206,14 @@ async fn restart_empty_db_seeds_watch_at_zero() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path();
 
-    {
-        let _ = SqliteStore::open_in_dir(path).await.expect("first open");
-    }
+    let first_dir = path.to_owned();
+    in_own_runtime(async move {
+        let _ = SqliteStore::open_in_dir(&first_dir)
+            .await
+            .expect("first open");
+    })
+    .await;
 
-    settle_close_race().await;
     let s = SqliteStore::open_in_dir(path).await.expect("reopen");
     assert_eq!(
         *s.subscribe().borrow(),
@@ -232,19 +238,21 @@ async fn open_in_dir_creates_dir_and_persists_at_neutrino_db() {
     let create_ev = create_event(*ALICE_ROOM_ID, *ALICE_USER_ID);
     let member_ev = member_join(*ALICE_ROOM_ID, *ALICE_USER_ID);
 
-    {
-        let s = SqliteStore::open_in_dir(&dir).await.expect("open_in_dir");
+    let first_dir = dir.clone();
+    in_own_runtime(async move {
+        let s = SqliteStore::open_in_dir(&first_dir)
+            .await
+            .expect("open_in_dir");
         s.create_room(&create_ev, &[member_ev])
             .await
             .expect("create room");
-    }
+    })
+    .await;
 
     assert!(
         dir.join("neutrino.db").exists(),
         "store must create the directory and name the DB <dir>/neutrino.db"
     );
-
-    settle_close_race().await;
 
     // Reopening the same directory must observe the prior write — the watch
     // seeds from MAX(stream_pos), so a non-zero position proves persistence.

@@ -3,78 +3,11 @@
 //! room and is therefore joined.
 #![cfg(not(feature = "multi-user-shim"))]
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use neutrino_ctl::Config;
-use neutrino_http::router;
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
-fn config() -> Config {
-    Config {
-        server_name: "example.org".to_string(),
-        bind_addr: "127.0.0.1:0".to_string(),
-        localpart: "alice".to_string(),
-        ..Default::default()
-    }
-}
-
-/// Build a router over a throwaway storage directory the test owns. The
-/// returned `TempDir` MUST be held for the lifetime of the router — dropping
-/// it deletes the database directory.
-async fn test_router() -> (axum::Router, tempfile::TempDir) {
-    let tmp = tempfile::TempDir::new().expect("create storage tempdir");
-    let mut cfg = config();
-    cfg.storage_dir = tmp.path().to_path_buf();
-    let store = std::sync::Arc::new(
-        neutrino_store_sqlite::SqliteStore::open_in_dir(&cfg.storage_dir)
-            .await
-            .expect("open store"),
-    );
-    let app = router(cfg, store).await.expect("router");
-    (app, tmp)
-}
-
-async fn post(app: &axum::Router, path: &str, body: &Value) -> (StatusCode, Value) {
-    drive(app, "POST", path, Some(body)).await
-}
-
-async fn put(app: &axum::Router, path: &str, body: &Value) -> (StatusCode, Value) {
-    drive(app, "PUT", path, Some(body)).await
-}
-
-async fn get(app: &axum::Router, path: &str) -> (StatusCode, Value) {
-    drive(app, "GET", path, None).await
-}
-
-async fn drive(
-    app: &axum::Router,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(path);
-    let req = match body {
-        Some(b) => {
-            builder = builder.header("content-type", "application/json");
-            builder
-                .body(Body::from(serde_json::to_vec(b).unwrap()))
-                .unwrap()
-        }
-        None => builder.body(Body::empty()).unwrap(),
-    };
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, value)
-}
+mod common;
+use common::{get, post, put, test_router};
 
 /// Create a room and send `n` text messages; returns the room id.
 async fn room_with_messages(app: &axum::Router, n: usize) -> String {

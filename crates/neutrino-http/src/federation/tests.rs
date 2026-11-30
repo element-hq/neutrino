@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+use crate::test_support::fresh_store;
 use crate::{router, router_with_store, router_with_store_and_fetcher};
 use neutrino_engine::{MissingEventsFetcher, MissingEventsQuery, TransportError};
 
@@ -274,16 +275,6 @@ async fn oneshot_json(app: &axum::Router, req: Request<Body>) -> (StatusCode, Va
 /// guard alive for the lifetime of the router — dropping it removes the
 /// directory and the DB (plus its `-wal`/`-shm` sidecars), unlike a bare
 /// `NamedTempFile` which would orphan the sidecars.
-async fn fresh_store() -> (Arc<SqliteStore>, TempDir) {
-    let tempdir = TempDir::new().expect("tempdir");
-    let store = Arc::new(
-        SqliteStore::open_in_dir(tempdir.path())
-            .await
-            .expect("open sqlite"),
-    );
-    (store, tempdir)
-}
-
 /// Build a seeded room with a linear chain of `n` message events whose
 /// `prev_events` form a real DAG. Returns the router (mounted over the
 /// seeded store), the room id, the create event id, and the IDs of the
@@ -4166,7 +4157,7 @@ fn membership_str(ev: &neutrino_event::Event) -> Option<String> {
 async fn outbound_federated_join_ingests_remote_room() {
     // Resident B hosts a public room.
     let (b_router, _b_store, room_id, _head, _tempfile) = seed_public_room().await;
-    let b_server = crate::federation::test_support::spawn_stub(b_router).await;
+    let b_server = crate::test_support::spawn_stub(b_router).await;
 
     // Joining server A (a.example, user @bob:a.example) starts empty.
     let (a_store, _a_temp) = fresh_store().await;
@@ -4200,8 +4191,8 @@ async fn outbound_join_falls_back_to_next_candidate() {
     // First candidate is a dead port; the join must fall back to the live
     // resident B and still succeed.
     let (b_router, _b_store, room_id, _head, _tempfile) = seed_public_room().await;
-    let b_server = crate::federation::test_support::spawn_stub(b_router).await;
-    let dead = crate::federation::test_support::dead_peer().await;
+    let b_server = crate::test_support::spawn_stub(b_router).await;
+    let dead = crate::test_support::dead_peer().await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_router = router_with_store(config_for("a.example", "bob"), a_store.clone());
@@ -4223,8 +4214,8 @@ async fn outbound_join_falls_back_to_next_candidate() {
 
 #[tokio::test]
 async fn outbound_join_all_candidates_dead_returns_502() {
-    let dead1 = crate::federation::test_support::dead_peer().await;
-    let dead2 = crate::federation::test_support::dead_peer().await;
+    let dead1 = crate::test_support::dead_peer().await;
+    let dead2 = crate::test_support::dead_peer().await;
     let (a_store, _a_temp) = fresh_store().await;
     let a_router = router_with_store(config_for("a.example", "bob"), a_store);
     // A syntactically valid room id we don't host.
@@ -4238,7 +4229,7 @@ async fn outbound_join_all_candidates_dead_returns_502() {
 async fn room_scoped_join_uses_pending_invite_server() {
     // Resident B hosts a public room and is reachable on an ephemeral port.
     let (b_router, _b_store, room_id, _head, _b_temp) = seed_public_room().await;
-    let b_server = crate::federation::test_support::spawn_stub(b_router).await;
+    let b_server = crate::test_support::spawn_stub(b_router).await;
 
     // Joining server A (@bob:a.example) starts empty — no `server_name` hint.
     let (a_store, _a_temp) = fresh_store().await;
@@ -4315,7 +4306,7 @@ async fn room_scoped_join_unknown_room_no_invite_returns_404() {
 async fn join_tries_hint_before_invite_fallback() {
     // Live resident B hosts the room and will satisfy the join.
     let (b_router, _b_store, room_id, _head, _b_temp) = seed_public_room().await;
-    let b_server = crate::federation::test_support::spawn_stub(b_router).await;
+    let b_server = crate::test_support::spawn_stub(b_router).await;
 
     // A live *decoy* hint that records each make_join hit and refuses (500), so
     // the test can prove the explicit hint is attempted *before* the invite
@@ -4335,7 +4326,7 @@ async fn join_tries_hint_before_invite_fallback() {
             }),
         )
     };
-    let decoy_server = crate::federation::test_support::spawn_stub(decoy).await;
+    let decoy_server = crate::test_support::spawn_stub(decoy).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_router = router_with_store(config_for("a.example", "bob"), a_store.clone());
@@ -4373,7 +4364,7 @@ async fn join_tries_hint_before_invite_fallback() {
     // `via` lists a dead hint (transport failure, skipped) then the live decoy
     // (contacted, refuses) ahead of the invite server — so the join can only
     // succeed by exhausting both hints in order and falling back to the invite.
-    let dead = crate::federation::test_support::dead_peer().await;
+    let dead = crate::test_support::dead_peer().await;
     let path = format!("/_matrix/client/v3/join/{room_id}?via={dead}&via={decoy_server}");
     let (status, body) = post_json(&a_router, &path, &json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -4423,7 +4414,7 @@ async fn hosted_room_with_live_local_member_and_pending_invite_does_not_federate
     // server. If the gate ever regressed and this federated, the join would
     // contact that dead server and 502; because the copy is live it must take
     // the local path and join (200) without any outbound request.
-    let dead = crate::federation::test_support::dead_peer().await;
+    let dead = crate::test_support::dead_peer().await;
     let inviter: OwnedUserId = format!("@alice:{dead}").parse().unwrap();
     let throwaway = EventBuilder::new(
         inviter.clone(),
@@ -4548,7 +4539,7 @@ async fn rejoining_hosted_room_with_no_local_members_resyncs_from_resident() {
         ],
         "timeline": [],
     });
-    let resident = crate::federation::test_support::spawn_stub(stub_resident(mj, sj)).await;
+    let resident = crate::test_support::spawn_stub(stub_resident(mj, sj)).await;
 
     // A's STALE copy: hosts the room only up to join_rules (no name), and has no
     // joined local member (alice is remote).
@@ -4590,7 +4581,7 @@ async fn federated_join_remote_403_surfaces_as_forbidden() {
         "/_matrix/federation/v1/make_join/{room_id}/{user_id}",
         axum::routing::get(|| async { StatusCode::FORBIDDEN }),
     );
-    let server = crate::federation::test_support::spawn_stub(forbidding).await;
+    let server = crate::test_support::spawn_stub(forbidding).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_router = router_with_store(config_for("a.example", "bob"), a_store.clone());
@@ -4819,16 +4810,16 @@ fn parse_server_names_lowercase_colon_and_drops_garbage() {
 /// was sent — as a real resident does), get_missing_events returns no events.
 /// Lets a test drive the outbound ingest path against deliberately broken state.
 fn stub_resident(make_join_body: Value, send_join_body: Value) -> axum::Router {
-    stub_resident_counting(make_join_body, send_join_body, std::time::Duration::ZERO).0
+    stub_resident_counting(make_join_body, send_join_body, None).0
 }
 
 /// As [`stub_resident`], also returning a counter of make_join hits so a test
 /// can assert how many join handshakes actually ran, and the last join sent to
-/// send_join, which is held for `send_join_delay` (a slow link) before answering.
+/// send_join, which (given `send_join_gate`) is held until the gate has a permit.
 fn stub_resident_counting(
     make_join_body: Value,
     send_join_body: Value,
-    send_join_delay: std::time::Duration,
+    send_join_gate: Option<Arc<tokio::sync::Semaphore>>,
 ) -> (
     axum::Router,
     Arc<std::sync::atomic::AtomicUsize>,
@@ -4858,8 +4849,11 @@ fn stub_resident_counting(
             rput(move |axum::Json(join): axum::Json<Value>| {
                 let sj = sj.clone();
                 let sent = sj_sent.clone();
+                let gate = send_join_gate.clone();
                 async move {
-                    tokio::time::sleep(send_join_delay).await;
+                    if let Some(gate) = gate {
+                        let _permit = gate.acquire().await.unwrap();
+                    }
                     let mut sj = (*sj).clone();
                     if sj.get("event").is_none() {
                         sj["event"] = join.clone();
@@ -4922,7 +4916,7 @@ async fn federated_join_dangling_state_dag_reference_fails_without_registering()
         "state_dag": [raw_to_value(&create), raw_to_value(&template)],
         "timeline": [],
     });
-    let b = crate::federation::test_support::spawn_stub(stub_resident(mj, sj)).await;
+    let b = crate::test_support::spawn_stub(stub_resident(mj, sj)).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_state = crate::AppState::from_store(config_for("a.example", "bob"), a_store.clone());
@@ -5040,7 +5034,7 @@ async fn federated_join_timeline_dangling_state_reference_does_not_fail() {
         ],
         "timeline": [raw_to_value(&msg)],
     });
-    let b = crate::federation::test_support::spawn_stub(stub_resident(mj, sj)).await;
+    let b = crate::test_support::spawn_stub(stub_resident(mj, sj)).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_state = crate::AppState::from_store(config_for("a.example", "bob"), a_store.clone());
@@ -5119,8 +5113,8 @@ async fn federated_join_rejected_by_cascade_fails_fast_with_502() {
         "state_dag": [raw_to_value(&create), raw_to_value(&msg), raw_to_value(&template)],
         "timeline": [],
     });
-    let (router, _, sent_join) = stub_resident_counting(mj, sj, std::time::Duration::ZERO);
-    let b = crate::federation::test_support::spawn_stub(router).await;
+    let (router, _, sent_join) = stub_resident_counting(mj, sj, None);
+    let b = crate::test_support::spawn_stub(router).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_state = crate::AppState::from_store(config_for("a.example", "bob"), a_store.clone());
@@ -5215,7 +5209,7 @@ async fn federated_join_foreign_event_in_response_fails_without_registering() {
         "timeline": [],
         "event": raw_to_value(&alice_join),
     });
-    let b = crate::federation::test_support::spawn_stub(stub_resident(mj, sj)).await;
+    let b = crate::test_support::spawn_stub(stub_resident(mj, sj)).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_state = crate::AppState::from_store(config_for("a.example", "bob"), a_store.clone());
@@ -5263,7 +5257,7 @@ async fn federated_join_missing_create_in_response_fails_without_registering() {
     let mj = json!({ "event": raw_to_value(&template), "room_version": ROOM_VERSION_ID });
     // No create anywhere in the response.
     let sj = json!({ "state_dag": [], "timeline": [] });
-    let b = crate::federation::test_support::spawn_stub(stub_resident(mj, sj)).await;
+    let b = crate::test_support::spawn_stub(stub_resident(mj, sj)).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_state = crate::AppState::from_store(config_for("a.example", "bob"), a_store.clone());
@@ -5292,10 +5286,10 @@ async fn federated_join_retry_reattaches_to_inflight_dance() {
     // an aborted waiter and its retry; only a /join arriving after the dance
     // resolves starts a fresh one.
     //
-    // A slow send_join (the resident holds the response for 1.5 s) keeps the
-    // dance in flight, so the retry deterministically lands while it is still
-    // running. The response is the ghost-referencing DAG, so once it arrives
-    // the dance resolves to 502 at ingest.
+    // The resident holds send_join until the retry has attached, so the retry
+    // deterministically lands while the dance is still running. The response
+    // is the ghost-referencing DAG, so once it arrives the dance resolves to
+    // 502 at ingest.
     let alice = alice();
     let create = EventBuilder::new(
         alice.clone(),
@@ -5335,9 +5329,9 @@ async fn federated_join_retry_reattaches_to_inflight_dance() {
         "state_dag": [raw_to_value(&create), raw_to_value(&template)],
         "timeline": [],
     });
-    let (router, make_joins, _) =
-        stub_resident_counting(mj, sj, std::time::Duration::from_millis(1500));
-    let b = crate::federation::test_support::spawn_stub(router).await;
+    let send_join_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (router, make_joins, _) = stub_resident_counting(mj, sj, Some(send_join_gate.clone()));
+    let b = crate::test_support::spawn_stub(router).await;
 
     let (a_store, _a_temp) = fresh_store().await;
     let a_state = crate::AppState::from_store(config_for("a.example", "bob"), a_store.clone());
@@ -5371,16 +5365,30 @@ async fn federated_join_retry_reattaches_to_inflight_dance() {
     waiter.abort();
 
     // The retry re-attaches: it inherits the running dance's outcome (the 502
-    // once the slow send_join lands — the retry's own 1ms timeout is unused)
+    // once the held send_join lands — the retry's own 1ms timeout is unused)
     // and the resident sees no second handshake.
-    let resp = crate::federation::join::federated_join_with(
-        &a_state,
-        zara.clone(),
-        &room_id,
-        std::slice::from_ref(&b),
-        std::time::Duration::from_millis(1),
-    )
-    .await;
+    let resp = {
+        let retry = crate::federation::join::federated_join_with(
+            &a_state,
+            zara.clone(),
+            &room_id,
+            std::slice::from_ref(&b),
+            std::time::Duration::from_millis(1),
+        );
+        tokio::pin!(retry);
+        // The retry attaches to the dance before its first await, so one poll
+        // suffices; only then may send_join answer.
+        std::future::poll_fn(|cx| {
+            assert!(
+                retry.as_mut().poll(cx).is_pending(),
+                "the dance is held at send_join"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        send_join_gate.add_permits(1);
+        retry.await
+    };
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(
         make_joins.load(std::sync::atomic::Ordering::SeqCst),
@@ -5810,7 +5818,7 @@ async fn outbound_invite_federates_then_persists() {
 #[tokio::test]
 async fn outbound_invite_peer_unreachable_persists_nothing() {
     let (a_app, a_store, room_id, _alice, _join, _tempfile) = seed_joined_room().await;
-    let dead = crate::federation::test_support::dead_peer().await;
+    let dead = crate::test_support::dead_peer().await;
     let dave = format!("@dave:{dead}");
     let dave_uid: OwnedUserId = dave.parse().unwrap();
 
@@ -5846,7 +5854,7 @@ async fn outbound_invite_peer_403_persists_nothing() {
             )
         }),
     );
-    let stub_name = crate::federation::test_support::spawn_stub(stub).await;
+    let stub_name = crate::test_support::spawn_stub(stub).await;
     let dave = format!("@dave:{stub_name}");
     let dave_uid: OwnedUserId = dave.parse().unwrap();
 
@@ -5948,7 +5956,7 @@ async fn outbound_invite_peer_returns_wrong_event_persists_nothing() {
             async move { (StatusCode::OK, axum::Json(body)) }
         }),
     );
-    let stub_name = crate::federation::test_support::spawn_stub(stub).await;
+    let stub_name = crate::test_support::spawn_stub(stub).await;
     let dave = format!("@dave:{stub_name}");
     let dave_uid: OwnedUserId = dave.parse().unwrap();
 
@@ -7082,7 +7090,7 @@ async fn send_oob_membership_other_than_inviter_rescinding_is_ignored() {
 #[tokio::test]
 async fn outbound_reject_invite_unreachable_server_still_removes_stub() {
     // The inviting server is dead; local rejection must proceed regardless.
-    let dead = crate::federation::test_support::dead_peer().await;
+    let dead = crate::test_support::dead_peer().await;
     let (a_store, _a_temp) = fresh_store().await;
     let a_router = router_with_store(config(), a_store.clone());
     let alice = alice();
@@ -7215,7 +7223,7 @@ async fn csapi_leave_declines_oob_reinvite_to_a_room_we_left() {
     // handshake: gating the out-of-band branch on the user's *in-room
     // membership* instead sees the stale `leave` and returns a lying 200,
     // stranding the invite forever (nothing clears a stub).
-    let dead = crate::federation::test_support::dead_peer().await;
+    let dead = crate::test_support::dead_peer().await;
     let (app, store, room_id, alice, join_id, _tempfile) = seed_joined_room().await;
 
     // Alice leaves in-room: current_state now holds her `leave`.
@@ -7273,7 +7281,7 @@ async fn csapi_leave_declines_oob_reinvite_to_a_room_we_left() {
 async fn reject_then_reinvite_resurrects_stub() {
     // Inbound invite → stub; reject (inviting server dead) → stub gone; a fresh
     // inbound invite resurrects it. The declined-then-reinvited round trip.
-    let dead = crate::federation::test_support::dead_peer().await;
+    let dead = crate::test_support::dead_peer().await;
     let (a_store, _a_temp) = fresh_store().await;
     let a_router = router_with_store(config(), a_store.clone());
     let alice = alice();

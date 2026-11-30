@@ -144,10 +144,9 @@ mod tests {
     use neutrino_store_sqlite::SqliteStore;
     use ruma::{OwnedRoomId, OwnedUserId, event_id};
     use serde_json::{Value, json};
-    use tempfile::TempDir;
 
     use super::*;
-    use crate::federation::test_support::spawn_stub;
+    use crate::test_support::{fresh_store, spawn_stub};
 
     const OWN: &str = "example.org";
 
@@ -159,16 +158,6 @@ mod tests {
     /// `peer_server` a joined destination `backfill_once` will resolve and ask.
     fn user_on(peer_server: &ruma::ServerName) -> OwnedUserId {
         format!("@peer:{peer_server}").parse().unwrap()
-    }
-
-    async fn fresh_store() -> (Arc<SqliteStore>, TempDir) {
-        let dir = TempDir::new().expect("tempdir");
-        let store = Arc::new(
-            SqliteStore::open_in_dir(dir.path())
-                .await
-                .expect("open sqlite"),
-        );
-        (store, dir)
     }
 
     fn create_event(sender: &OwnedUserId) -> Event {
@@ -622,9 +611,9 @@ mod tests {
         // making the failover order deterministic rather than port-luck.
         let (store, _dir) = fresh_store().await;
         let (stub, live) = PeerStub::spawn().await;
-        let mut dead = crate::federation::test_support::dead_peer().await;
+        let mut dead = crate::test_support::dead_peer().await;
         while dead.as_str() >= live.as_str() {
-            dead = crate::federation::test_support::dead_peer().await;
+            dead = crate::test_support::dead_peer().await;
         }
 
         let (room_id, create_id) =

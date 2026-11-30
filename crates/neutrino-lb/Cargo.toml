@@ -29,3 +29,6 @@ base64 = "0.22.1"
 # provider — every process that builds a `reqwest::Client` must then install one
 # first (see `install_crypto_provider`). ring keeps it aws-lc-rs-free.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

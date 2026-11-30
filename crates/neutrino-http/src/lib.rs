@@ -2321,6 +2321,49 @@ async fn default_fallback() -> (StatusCode, &'static str) {
     )
 }
 
+/// Test scaffolding shared across modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use axum::Router;
+    use neutrino_store_sqlite::SqliteStore;
+    use ruma::OwnedServerName;
+    use tempfile::TempDir;
+
+    /// A store over a throwaway directory; hold the `TempDir` as long as the store.
+    pub(crate) async fn fresh_store() -> (Arc<SqliteStore>, TempDir) {
+        let tmp = TempDir::new().expect("create tempdir");
+        let store = SqliteStore::open_in_dir(tmp.path())
+            .await
+            .expect("open store");
+        (Arc::new(store), tmp)
+    }
+
+    /// Bind an axum stub on an ephemeral localhost port and return its
+    /// `ServerName` (`127.0.0.1:{port}`) — exactly what the outbound resolver
+    /// turns into `http://…`. The listener is bound before the task spawns, so
+    /// the OS accept queue absorbs an immediate client connect (no readiness
+    /// race).
+    pub(crate) async fn spawn_stub(app: Router) -> OwnedServerName {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("127.0.0.1:{port}").parse().unwrap()
+    }
+
+    /// A `ServerName` for a port nothing listens on: bind to grab a free port,
+    /// then drop the listener so every connect attempt is refused.
+    pub(crate) async fn dead_peer() -> OwnedServerName {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("127.0.0.1:{port}").parse().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2809,7 +2852,7 @@ mod tests {
         // isolation. A regression that dropped/mis-wired the receiver would hang
         // here and trip the timeout.
         //
-        // We seed an outbox row destined for a dead peer so the sender supervisor
+        // We seed an outbox row destined for a silent peer so the sender supervisor
         // spawns a live per-destination task. The key regression this pins is that
         // a live sender task does NOT block `serve` from returning after
         // `Command::Shutdown`. (That the supervisor actually aborts its children
@@ -2819,14 +2862,17 @@ mod tests {
         use neutrino_store::{EventStore, RoomStore};
 
         let tmp = TempDir::new().expect("tempdir");
-        let config = test_config(&tmp);
+        // No startup jitter: the per-destination task dials straight away.
+        let config = Config {
+            startup_jitter: Duration::ZERO,
+            ..test_config(&tmp)
+        };
 
-        // Open the store and seed one outbox row to a dead peer (nothing listens
-        // on this port after we drop the listener).
-        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
-        let dead_port = dead_listener.local_addr().expect("addr").port();
-        drop(dead_listener);
-        let dead_peer: ruma::OwnedServerName = format!("127.0.0.1:{dead_port}")
+        // Open the store and seed one outbox row to a peer that accepts the
+        // connection but never answers, so the delivery attempt stays in flight.
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind silent");
+        let silent_port = silent_listener.local_addr().expect("addr").port();
+        let silent_peer: ruma::OwnedServerName = format!("127.0.0.1:{silent_port}")
             .parse()
             .expect("parse server name");
 
@@ -2848,8 +2894,8 @@ mod tests {
         .expect("build create");
         let room_id = create.room_id.clone();
         store.create_room(&create, &[]).await.expect("create_room");
-        // Persist a message event to the dead peer's outbox — this is what makes
-        // the sender supervisor spawn a per-destination task that keeps retrying.
+        // Persist a message event to the silent peer's outbox — this is what makes
+        // the sender supervisor spawn a per-destination task.
         let msg = EventBuilder::new(
             sender,
             "m.room.message".to_owned(),
@@ -2861,7 +2907,7 @@ mod tests {
         .build()
         .expect("build msg");
         store
-            .persist_event(&msg, &[&*dead_peer])
+            .persist_event(&msg, &[&*silent_peer])
             .await
             .expect("persist_event");
 
@@ -2878,9 +2924,12 @@ mod tests {
             None,
         ));
 
-        // Give the sender supervisor a moment to discover the dead peer and
-        // spawn its per-destination task (which will be retrying the dead peer).
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The peer's inbound connection proves the supervisor spawned the
+        // per-destination task and it is mid-delivery.
+        let _conn = tokio::time::timeout(Duration::from_secs(5), silent_listener.accept())
+            .await
+            .expect("sender must dial the silent peer")
+            .expect("accept");
 
         tx.send(Command::Shutdown).expect("send shutdown");
         let joined = tokio::time::timeout(Duration::from_secs(5), server)

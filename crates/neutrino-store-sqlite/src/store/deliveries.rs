@@ -124,16 +124,8 @@ mod tests {
     use crate::SqliteStore;
     use crate::tests::{
         ALICE_ROOM_ID, ALICE_USER_ID, BOB_ROOM_ID, BOB_USER_ID, create_event, message_with_ts,
-        store,
+        store, store_with_room,
     };
-
-    async fn store_with_room() -> SqliteStore {
-        let s = store().await;
-        s.create_room(&create_event(*ALICE_ROOM_ID, *ALICE_USER_ID), &[])
-            .await
-            .unwrap();
-        s
-    }
 
     #[tokio::test]
     async fn no_marks_initially() {

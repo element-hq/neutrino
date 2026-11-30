@@ -20,13 +20,33 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 /// Reserve an ephemeral loopback port and free it. A small bind race is
-/// unavoidable (the server re-binds it); the readiness sleep below covers it,
-/// as in `neutrino-lb`'s own tests and the `neutrino-http` e2e.
+/// unavoidable (the server re-binds it).
 async fn free_port() -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
     drop(l);
     a
+}
+
+/// Poll the homeserver's CSAPI until it answers, panicking after 10s. The
+/// sidecar ingress binds on `serve`'s first poll, before any request is
+/// handled, so a ready homeserver implies a bound ingress.
+async fn await_ready(http_base: &str) {
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{http_base}/_matrix/client/versions");
+    let ready = async {
+        loop {
+            if let Ok(r) = http.get(&url).send().await
+                && r.status().is_success()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap_or_else(|_| panic!("{http_base} never became ready"));
 }
 
 /// A node started via `entrypoint`. Holds what must stay alive: the command
@@ -77,8 +97,8 @@ async fn two_in_process_nodes_federate_over_cbor() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
 
-    // Let both homeservers + sidecars bind.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    await_ready(&a.http_base).await;
+    await_ready(&b.http_base).await;
 
     // Plain client (no ambient proxy) talking to each homeserver's loopback
     // CSAPI directly. Only the server↔server federation hop goes through the
@@ -195,8 +215,7 @@ async fn entrypoint_tears_down_sidecar_when_homeserver_stops() {
             .map_err(|e| e.to_string())
     });
 
-    // Let the homeserver + sidecar bind.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    await_ready(&format!("http://{hs}")).await;
 
     // Wind the homeserver down; entrypoint must cancel + join the sidecar and
     // return Ok, not hang.
@@ -254,7 +273,7 @@ async fn embedded_config_with_handoff_comes_up_and_publishes_identity() {
             .map_err(|e| e.to_string())
     });
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    await_ready(&format!("http://{hs}")).await;
     assert!(
         !handle.is_finished(),
         "embedded entrypoint exited at startup: {:?}",

@@ -8,37 +8,13 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use neutrino_ctl::Config;
-use neutrino_http::router;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+mod common;
+use common::{respond, test_router};
+
 const SYNC_PATH: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
-
-fn config() -> Config {
-    Config {
-        server_name: "example.org".to_string(),
-        bind_addr: "127.0.0.1:0".to_string(),
-        localpart: "alice".to_string(),
-        ..Default::default()
-    }
-}
-
-/// Build a router over a throwaway storage directory the test owns. The
-/// returned `TempDir` MUST be held for the lifetime of the router — dropping
-/// it deletes the database directory.
-async fn test_router() -> (axum::Router, tempfile::TempDir) {
-    let tmp = tempfile::TempDir::new().expect("create storage tempdir");
-    let mut cfg = config();
-    cfg.storage_dir = tmp.path().to_path_buf();
-    let store = std::sync::Arc::new(
-        neutrino_store_sqlite::SqliteStore::open_in_dir(&cfg.storage_dir)
-            .await
-            .expect("open store"),
-    );
-    let app = router(cfg, store).await.expect("router");
-    (app, tmp)
-}
 
 /// Send a request with an optional Bearer token and JSON body.
 async fn send(
@@ -58,17 +34,7 @@ async fn send(
     let req = builder
         .body(Body::from(serde_json::to_vec(body).unwrap()))
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: Value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, value)
+    respond(app, req).await
 }
 
 /// Register a user via the two-step UIA stub; return (user_id, access_token).

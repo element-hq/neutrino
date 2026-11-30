@@ -333,7 +333,7 @@ mod tests {
         let app = Router::new().route(
             "/slow",
             get(|| async {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                std::future::pending::<()>().await;
                 "too late"
             }),
         );
@@ -387,6 +387,18 @@ mod tests {
         assert!(matches!(err, WireError::Transport(_)), "got {err:?}");
     }
 
+    /// Waits until a server accepts TCP connections on `addr`.
+    async fn wait_until_listening(addr: std::net::SocketAddr) {
+        let listening = async {
+            while tokio::net::TcpStream::connect(addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), listening)
+            .await
+            .unwrap_or_else(|_| panic!("nothing listening on {addr} within 5s"));
+    }
+
     // A WireHandler that echoes the request body and reports the seen path.
     struct EchoHandler;
 
@@ -413,8 +425,7 @@ mod tests {
         let server_token = token.clone();
         let handle =
             tokio::spawn(async move { server.serve(Arc::new(EchoHandler), server_token).await });
-        // Give the listener a moment to bind.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_listening(addr).await;
 
         let client = HttpWireClient::new();
         let resp = client
@@ -451,7 +462,7 @@ mod tests {
         let server_token = token.clone();
         let handle =
             tokio::spawn(async move { server.serve(Arc::new(EchoHandler), server_token).await });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until_listening(addr).await;
 
         let client = HttpWireClient::new();
         let resp = client
