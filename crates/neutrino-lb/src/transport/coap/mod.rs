@@ -108,6 +108,12 @@ pub struct CoapWireClient {
     token_counter: AtomicU32,
 }
 
+/// The whole-exchange timeout of a Q-Block client under `qblock`: twice its
+/// recovery linger, floored at `REQUEST_TIMEOUT`.
+pub(super) fn qblock_request_timeout(qblock: &coap::qblock::QBlockConfig) -> Duration {
+    crate::REQUEST_TIMEOUT.max(qblock.recovery_linger().saturating_mul(2))
+}
+
 impl CoapWireClient {
     pub fn new() -> Self {
         Self {
@@ -141,13 +147,10 @@ impl CoapWireClient {
     /// bounded by ~2× linger. We floor at `REQUEST_TIMEOUT`, so the default tuning
     /// (linger 24 s → 48 s < 60 s) is unchanged; only larger tunings scale it up.
     pub fn with_qblock(block1_size: Option<usize>, qblock: coap::qblock::QBlockConfig) -> Self {
-        let rounds = qblock.non_max_retransmit.saturating_add(2);
-        let linger = qblock.non_receive_timeout.saturating_mul(rounds);
-        let request_timeout = crate::REQUEST_TIMEOUT.max(linger.saturating_mul(2));
         Self {
             block1_size,
+            request_timeout: qblock_request_timeout(&qblock),
             qblock: Some(qblock),
-            request_timeout,
             ..Self::new()
         }
     }

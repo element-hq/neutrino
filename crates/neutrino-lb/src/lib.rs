@@ -18,7 +18,8 @@
 //! A medium declares facts ([`LinkProfile`]) and
 //! [`WireKind::coap_qblock_for_profile`] derives the Q-Block config from them:
 //! the block size from its MTU and, for a medium that meters its sends, the
-//! timing from its [`LinkPacing`] ([`QBlockTuning::for_pacing`]). The
+//! timing from its [`LinkPacing`] ([`QBlockTuning::for_pacing`]), re-derived
+//! as each transfer over an injected link starts. The
 //! load-bearing value is `non_receive_timeout`: coap-rs fires recovery on time
 //! since last activity, so a timeout at or below the sender's own inter-burst
 //! pause reads that pause as loss, and the recovery traffic then competes for
@@ -330,6 +331,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use coap::qblock::QBlockConfigSource;
 use tokio_util::sync::CancellationToken;
 
 use crate::ingress::IngressHandler;
@@ -339,6 +341,21 @@ use crate::transport::http::{HttpWireClient, HttpWireServer};
 use crate::transport::{WireClient, WireError, WireHandler, WireServer};
 
 pub use egress::Egress;
+
+/// The Q-Block immediate timing of a transfer over `link`.
+/// Either link's pacing, or `qblock` on an unpaced link.
+fn live_qblock(
+    link: Arc<dyn DatagramLink>,
+    qblock: QBlockTuning,
+    block1_size: Option<usize>,
+) -> QBlockConfigSource {
+    QBlockConfigSource::new(move || {
+        link.profile()
+            .pacing
+            .map_or(qblock, QBlockTuning::for_pacing)
+            .to_qblock_config(block1_size)
+    })
+}
 
 /// Build both halves for `config`: the [`Egress`] the homeserver sends its
 /// federation through, and the [`Ingress`] that serves peers. The wire
@@ -397,8 +414,8 @@ pub fn start(config: LbConfig) -> Result<(Egress, Ingress), WireError> {
                 qblock,
             },
         ) => {
-            let hub = Hub::new(link);
-            let cfg = qblock.to_qblock_config(block1_size);
+            let hub = Hub::new(link.clone());
+            let cfg = live_qblock(link, qblock, block1_size);
             (
                 Arc::new(LinkCoapWireClient::with_qblock(
                     hub.clone(),
@@ -555,6 +572,47 @@ mod profile_tests {
             Some(Duration::from_millis(800))
         );
         assert_eq!(QBlockTuning::default().response_slot, None);
+    }
+
+    /// A link that changes its pacing while running retunes the transfers
+    /// that start afterwards, and falls back to the configured timing once it
+    /// stops declaring any.
+    #[test]
+    fn a_link_retunes_qblock_timing_as_its_pacing_changes() {
+        struct Retunable(std::sync::Mutex<Option<LinkPacing>>);
+        #[async_trait::async_trait]
+        impl DatagramLink for Retunable {
+            async fn send(&self, _: &[u8], _: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Option<(LinkAddr, Vec<u8>)> {
+                None
+            }
+            fn profile(&self) -> LinkProfile {
+                LinkProfile {
+                    pacing: *self.0.lock().unwrap(),
+                    ..LinkProfile::default()
+                }
+            }
+        }
+        let pacing = |secs| LinkPacing {
+            datagram_interval: Duration::from_secs(secs),
+            max_queueing_delay: Duration::from_secs(5 * secs),
+        };
+        let link = Arc::new(Retunable(std::sync::Mutex::new(Some(pacing(1)))));
+        let source = live_qblock(link.clone(), QBlockTuning::default(), None);
+        assert_eq!(source.get().response_slot, Some(Duration::from_secs(1)));
+
+        *link.0.lock().unwrap() = Some(pacing(2));
+        let retuned = source.get();
+        assert_eq!(retuned.response_slot, Some(Duration::from_secs(2)));
+        assert_eq!(retuned.non_timeout, Duration::from_secs(10));
+
+        *link.0.lock().unwrap() = None;
+        assert_eq!(
+            source.get().non_timeout,
+            QBlockTuning::default().non_timeout
+        );
     }
 
     /// An unmetered medium is left on the RFC defaults: the derivation exists
