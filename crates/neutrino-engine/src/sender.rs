@@ -901,6 +901,13 @@ mod tests {
         panic!("outbox for {dest} not drained within timeout");
     }
 
+    /// With time paused, returns once no task can make progress: a sleep
+    /// auto-advances only when the runtime is idle, and the store's I/O runs on
+    /// the blocking pool, which holds the clock while it works.
+    async fn until_idle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
     /// Enqueue a durable advertisement obligation for `dest` + `room` by
     /// persisting a non-state event with `advertise_to = [dest]` (and no outbox
     /// destination). The event also advances the timeline head, so our heads
@@ -1231,7 +1238,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn discovers_destination_added_after_startup() {
         // Pool starts against an empty outbox; a later persist must wake it.
         let stub = Arc::new(Stub::default());
@@ -1251,8 +1258,8 @@ mod tests {
             EventPolicy::trusted_network(),
             null_poke(),
         ));
-        // Give the supervisor a moment to reach its idle `changed()` await.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The supervisor has reached its idle `changed()` await.
+        until_idle().await;
 
         // A later persist must wake the supervisor and spawn the task.
         let sender: OwnedUserId = "@alice:local.test".parse().unwrap();
@@ -1713,7 +1720,7 @@ mod tests {
     /// Cancelling the shutdown token makes the supervisor break out of its loop,
     /// abort its per-destination children, and RETURN — even with a live store and
     /// a forever-retrying dead-peer child task.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn supervisor_returns_on_shutdown() {
         let dead: OwnedServerName = "dead.test".parse().unwrap();
         let stub = Arc::new(Stub::default());
@@ -1736,7 +1743,7 @@ mod tests {
 
         // Let the supervisor enumerate the dead peer and spawn its (forever-retrying)
         // child before we signal shutdown, so we exercise the drain+abort path.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        until_idle().await;
 
         shutdown.cancel();
 

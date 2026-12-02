@@ -5,52 +5,17 @@
 //! `e2e_sliding_sync.rs`: setup goes through tokenless CSAPI.
 #![cfg(not(feature = "multi-user-shim"))]
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use neutrino_ctl::Config;
-use neutrino_http::router;
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tower::ServiceExt;
+
+mod common;
+use common::{drive, test_router, with_query};
 
 const SYNC_PATH: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
 const ALICE: &str = "@alice:example.org";
 
-async fn test_router() -> (axum::Router, tempfile::TempDir) {
-    let tmp = tempfile::TempDir::new().expect("create storage tempdir");
-    let cfg = Config {
-        server_name: "example.org".to_string(),
-        bind_addr: "127.0.0.1:0".to_string(),
-        localpart: "alice".to_string(),
-        storage_dir: tmp.path().to_path_buf(),
-        ..Default::default()
-    };
-    let store = std::sync::Arc::new(
-        neutrino_store_sqlite::SqliteStore::open_in_dir(&cfg.storage_dir)
-            .await
-            .expect("open store"),
-    );
-    let app = router(cfg, store).await.expect("router");
-    (app, tmp)
-}
-
 async fn request(app: &axum::Router, method: &str, uri: &str, body: &Value) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, value)
+    drive(app, method, uri, Some(body)).await
 }
 
 /// A room with two messages; returns `(room_id, older, newer)`.
@@ -100,10 +65,7 @@ fn sync_body(conn_id: &str) -> Value {
 }
 
 async fn sync(app: &axum::Router, conn_id: &str, query: Option<&str>) -> Value {
-    let uri = match query {
-        Some(q) => format!("{SYNC_PATH}?{q}"),
-        None => SYNC_PATH.to_owned(),
-    };
+    let uri = with_query(SYNC_PATH, query);
     let (status, body) = request(app, "POST", &uri, &sync_body(conn_id)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body

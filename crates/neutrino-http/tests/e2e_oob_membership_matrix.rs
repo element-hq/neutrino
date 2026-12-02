@@ -618,7 +618,6 @@ const EXPECTED_MAKE_TEMPLATES: [TemplateCell; 8] = [
 async fn matrix_make_join_and_make_leave_across_prior_memberships() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let mut observed = Vec::new();
@@ -728,7 +727,6 @@ const EXPECTED_MAKE_JOIN_INVITE_ONLY: [InviteOnlyCell; 4] = [
 async fn matrix_make_join_on_invite_only_room_across_prior_memberships() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let mut observed = Vec::new();
@@ -839,7 +837,6 @@ const EXPECTED_SEND_JOIN_LEAVE: [SendCell; 8] = [
 async fn matrix_send_join_and_send_leave_across_prior_memberships() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let mut observed = Vec::new();
@@ -971,7 +968,6 @@ const EXPECTED_SEND_TXN_MEMBERSHIP: [TxnCell; 12] = [
 async fn matrix_send_transaction_membership_across_prior_memberships() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let mut observed = Vec::new();
@@ -1093,7 +1089,6 @@ const EXPECTED_INVITE_INVITEE: [InviteeCell; 4] = [
 async fn matrix_invite_endpoint_against_invitee_across_prior_memberships() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let mut observed = Vec::new();
@@ -1213,7 +1208,6 @@ const EXPECTED_RESCISSION: [RescindCell; 4] = [
 async fn matrix_send_rescission_against_invitee_across_prior_memberships() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let mut observed = Vec::new();
@@ -1287,7 +1281,6 @@ async fn matrix_send_rescission_against_invitee_across_prior_memberships() {
 async fn make_join_without_ver_is_refused_regardless_of_membership() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     for prior in Prior::all() {
@@ -1352,7 +1345,6 @@ async fn make_join_without_ver_is_refused_regardless_of_membership() {
 async fn make_leave_hands_out_a_template_send_leave_will_refuse() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     for prior in [Prior::Never, Prior::Left] {
@@ -1401,7 +1393,6 @@ async fn make_leave_hands_out_a_template_send_leave_will_refuse() {
 async fn oob_invite_is_visible_to_sync_but_not_to_the_state_endpoint() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let room = room_in_state(&http, &a, &b, Prior::Invited, "public_chat").await;
@@ -1445,7 +1436,6 @@ async fn oob_invite_is_visible_to_sync_but_not_to_the_state_endpoint() {
 async fn invite_to_a_room_the_invitee_left_is_surfaced() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let http = client();
 
     let room = room_in_state_on_both(&http, &a, &b, Prior::Left).await;
@@ -1489,7 +1479,6 @@ async fn csapi_invite_join_leave_reinvite_round_trip() {
     for preset in ["public_chat", "private_chat"] {
         let a = start_node("alice").await;
         let b = start_node("bob").await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
         let http = client();
 
         let (status, body) = csapi(

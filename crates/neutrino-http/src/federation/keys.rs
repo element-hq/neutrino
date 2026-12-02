@@ -93,7 +93,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::federation::test_support::spawn_stub;
+    use crate::test_support::spawn_stub;
 
     /// A stub whose `/_matrix/key/v2/server` body is whatever `body` holds
     /// at request time (the signer needs the stub's name, so the body is

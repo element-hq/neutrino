@@ -491,16 +491,9 @@ mod tests {
     use neutrino_store::{DagStore, Event, EventStore, RoomStore};
     use ruma::{EventId, OwnedEventId, event_id, room_id};
 
-    use crate::SqliteStore;
-    use crate::tests::{ALICE_ROOM_ID, ALICE_USER_ID, create_event, message_with_prev, store};
-
-    async fn store_with_room() -> SqliteStore {
-        let s = store().await;
-        s.create_room(&create_event(*ALICE_ROOM_ID, *ALICE_USER_ID), &[])
-            .await
-            .unwrap();
-        s
-    }
+    use crate::tests::{
+        ALICE_ROOM_ID, ALICE_USER_ID, create_event, message_with_prev, store, store_with_room,
+    };
 
     /// Message event with an explicit `origin_server_ts` and `prev_events`.
     /// The walk orders by `origin_server_ts` (the depth proxy), so DAG tests

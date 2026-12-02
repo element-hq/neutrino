@@ -26,6 +26,18 @@ async fn free_addr() -> std::net::SocketAddr {
     a
 }
 
+/// Waits until a server accepts TCP connections on `addr`.
+async fn wait_until_listening(addr: std::net::SocketAddr) {
+    let listening = async {
+        while tokio::net::TcpStream::connect(addr).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), listening)
+        .await
+        .unwrap_or_else(|_| panic!("nothing listening on {addr} within 5s"));
+}
+
 /// Wraps the real `HttpWireClient` and records the body it puts on the wire, so
 /// the test can prove the egress→ingress hop actually carries CBOR (and not
 /// JSON) — a no-op transcode would otherwise pass this test silently.
@@ -87,7 +99,7 @@ async fn json_request_survives_egress_ingress_roundtrip() {
     let resolver: Arc<dyn DestinationResolver> = Arc::new(DirectResolver);
     let egress = Egress::new(wire_client, resolver, None);
 
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    wait_until_listening(ingress_addr).await;
 
     // 4. Act as neutrino-http: send through the egress to `ingress_addr`.
     let resp = egress
@@ -190,7 +202,7 @@ async fn capture_records_both_legs_as_http_json() {
     let wire_client: Arc<dyn WireClient> = Arc::new(HttpWireClient::new());
     let resolver: Arc<dyn DestinationResolver> = Arc::new(DirectResolver);
     let egress = Egress::new(wire_client, resolver, Some(capture.clone()));
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    wait_until_listening(ingress_addr).await;
 
     let resp = egress
         .send(

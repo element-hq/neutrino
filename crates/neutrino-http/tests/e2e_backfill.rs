@@ -99,9 +99,6 @@ async fn backfill_serves_remote_history_on_back_pagination() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
 
-    // Let both servers come up.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
     // A plain client (no ambient proxy) talking directly to each homeserver's
     // CSAPI. The federation hops (make_join/send_join, backfill) are server↔
     // server; these CSAPI calls are not.

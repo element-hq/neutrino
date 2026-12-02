@@ -14,39 +14,13 @@
 //! default build; the shim's coverage lives in `tests/e2e_multi_user.rs`.
 #![cfg(not(feature = "multi-user-shim"))]
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use neutrino_ctl::Config;
-use neutrino_http::router;
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tower::ServiceExt;
+
+mod common;
+use common::{put, test_router, with_query};
 
 const SYNC_PATH: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
-
-fn config() -> Config {
-    Config {
-        server_name: "example.org".to_string(),
-        bind_addr: "127.0.0.1:0".to_string(),
-        localpart: "alice".to_string(),
-        ..Default::default()
-    }
-}
-
-/// Build a router over a throwaway storage directory the test owns. The
-/// returned `TempDir` MUST be held for the lifetime of the router — dropping
-/// it deletes the database directory.
-async fn test_router() -> (axum::Router, tempfile::TempDir) {
-    let tmp = tempfile::TempDir::new().expect("create storage tempdir");
-    let mut cfg = config();
-    cfg.storage_dir = tmp.path().to_path_buf();
-    let store = std::sync::Arc::new(
-        neutrino_store_sqlite::SqliteStore::open_in_dir(&cfg.storage_dir)
-            .await
-            .expect("open store"),
-    );
-    let app = router(cfg, store).await.expect("router");
-    (app, tmp)
-}
 
 /// POST a JSON body to `path` with the optional query string appended.
 async fn post(
@@ -55,48 +29,7 @@ async fn post(
     query: Option<&str>,
     body: &Value,
 ) -> (StatusCode, Value) {
-    let uri = match query {
-        Some(q) => format!("{path}?{q}"),
-        None => path.to_string(),
-    };
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: Value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, value)
-}
-
-/// PUT helper for the `/send/{type}/{txn}` endpoint.
-async fn put(app: &axum::Router, path: &str, body: &Value) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method("PUT")
-        .uri(path)
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: Value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, value)
+    common::post(app, &with_query(path, query), body).await
 }
 
 fn sync_body_with_default_list() -> Value {

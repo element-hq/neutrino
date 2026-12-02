@@ -22,6 +22,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod common;
+use common::wait_for_ingress;
+
 const GROUP: &[u8] = b"group";
 
 /// A datagram and the link address it came from.
@@ -132,7 +135,7 @@ async fn the_group_header_reaches_send_through_lb() {
     let _c = MeshLink::join(&mesh, "c");
     let (egress, ingress) = neutrino_lb::start(lb_config(MeshLink::join(&mesh, "a"))).unwrap();
     tokio::spawn(ingress.serve(axum::Router::new(), shutdown.clone()));
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_ingress(&egress, "b").await;
 
     let send = |dest: &'static str, txn: &'static str, group: Option<&'static str>| {
         let mut req =

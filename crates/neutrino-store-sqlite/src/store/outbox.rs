@@ -162,21 +162,12 @@ impl FederationOutbox for SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use neutrino_store::{EventStore, FederationOutbox, RoomStore};
+    use neutrino_store::{EventStore, FederationOutbox};
     use ruma::{event_id, server_name};
 
-    use crate::SqliteStore;
     use crate::tests::{
-        ALICE_ROOM_ID, ALICE_USER_ID, create_event, message, message_with_ts, store,
+        ALICE_ROOM_ID, ALICE_USER_ID, message, message_with_ts, store, store_with_room,
     };
-
-    async fn store_with_room() -> SqliteStore {
-        let s = store().await;
-        s.create_room(&create_event(*ALICE_ROOM_ID, *ALICE_USER_ID), &[])
-            .await
-            .unwrap();
-        s
-    }
 
     #[tokio::test]
     async fn pending_destinations_empty_initially() {

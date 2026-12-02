@@ -14,56 +14,17 @@
 //! depends on it).
 #![cfg(not(feature = "multi-user-shim"))]
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
-use neutrino_ctl::{Command, Config, DiscoveryRegistry};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 
-/// Reserve an ephemeral loopback port and free it, to pick the ingress port
-/// number (the CoAP server binds UDP on it); the readiness wait below covers
-/// the small bind race.
-async fn free_port() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a = l.local_addr().unwrap();
-    drop(l);
-    a
-}
+mod common;
+use common::{LbNode, start_lb_node};
 
-/// A running homeserver + its CoAP sidecar. Holds what must stay alive: the
-/// command sender (dropping it shuts the server down) and the storage tempdir
-/// (dropping it deletes the DB).
-struct Node {
-    /// Public name peers resolve to — the sidecar ingress (UDP) address.
-    server_name: String,
-    /// Loopback base URL of the homeserver's own HTTP, for driving CSAPI.
-    http_base: String,
-    _cmd_tx: mpsc::UnboundedSender<Command>,
-    _tmp: tempfile::TempDir,
-}
-
-/// Stand up one node: a homeserver running a `WireKind::Coap` sidecar whose
-/// ingress is the node's `server_name`.
-async fn start_node(localpart: &str) -> Node {
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_listener.local_addr().unwrap();
-
-    let ingress = free_port().await; // == server_name (UDP, what peers reach)
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let server_name = ingress.to_string();
-    let config = Config {
-        server_name: server_name.clone(),
-        bind_addr: "127.0.0.1:0".to_string(),
-        localpart: localpart.to_string(),
-        storage_dir: tmp.path().to_path_buf(),
-        ..Default::default()
-    };
-
-    let lb = neutrino_lb::LbConfig {
-        ingress_bind: ingress,
+/// Stand up one node over the CoAP wire.
+async fn start_node(localpart: &str) -> LbNode {
+    start_lb_node(
+        localpart,
         // Small, *coordinated* CoAP budget so the make_join/send_join handshake
         // genuinely crosses Block1/Block2 boundaries (with the defaults an empty
         // room's state fits one ~1 KiB datagram and the blockwise path never
@@ -72,50 +33,18 @@ async fn start_node(localpart: &str) -> Node {
         // the per-block message size — each block also carries the repeated path
         // + `authorization` (X-Matrix) options (~165 B), so the budget must clear
         // `block1_size + options`, not just `block1_size` (256 B is too tight).
-        wire: neutrino_lb::WireKind::Coap {
+        neutrino_lb::WireKind::Coap {
             block1_size: Some(128),
             max_message_size: Some(512),
         },
-        resolver: None,
-        link: None,
-        capture: None,
-    };
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let store = std::sync::Arc::new(
-            neutrino_store_sqlite::SqliteStore::open_in_dir(&config.storage_dir)
-                .await
-                .unwrap(),
-        );
-
-        let _ = neutrino_http::serve(
-            http_listener,
-            config,
-            store,
-            cmd_rx,
-            std::sync::Arc::new(DiscoveryRegistry::new()),
-            None,
-            neutrino_event::EventPolicy::trusted_network(),
-            Some(neutrino_lb::start(lb).unwrap()),
-        )
-        .await;
-    });
-
-    Node {
-        server_name,
-        http_base: format!("http://{http_addr}"),
-        _cmd_tx: cmd_tx,
-        _tmp: tmp,
-    }
+    )
+    .await
 }
 
 #[tokio::test]
 async fn message_converges_through_coap_sidecars() {
     let a = start_node("alice").await;
     let b = start_node("bob").await;
-
-    // Let both sidecars bind their UDP listeners and the servers come up.
-    tokio::time::sleep(Duration::from_millis(250)).await;
 
     neutrino_lb::install_crypto_provider();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();

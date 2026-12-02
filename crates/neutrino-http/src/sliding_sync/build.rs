@@ -1146,11 +1146,12 @@ mod unit_tests {
     use ruma::{event_id, room_id, user_id};
 
     use super::super::conn::RoomSent;
-    use super::super::tests::{fresh_store, make_event_from_json, no_shutdown, setup_joined_room};
+    use super::super::tests::{make_event_from_json, no_shutdown, setup_joined_room};
     use super::super::{Membership, SyncState};
     use super::{
         CombinedCfg, build_room, diff_required_state, effective_range, required_state_matches,
     };
+    use crate::test_support::fresh_store;
 
     #[tokio::test]
     async fn build_room_shapes_a_rescinded_invite_as_a_leave() {

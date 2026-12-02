@@ -25,3 +25,4 @@ neutrino-store = { path = "../neutrino-store" }
 # backend). store-sqlite does not depend on engine, so this is acyclic.
 neutrino-store-sqlite = { path = "../neutrino-store-sqlite" }
 tempfile = "3.27.0"
+tokio = { workspace = true, features = ["test-util"] }

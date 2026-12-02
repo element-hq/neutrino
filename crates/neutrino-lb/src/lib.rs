@@ -656,8 +656,11 @@ mod serve_selection_tests {
     /// Test-only [`DatagramLink`] that never yields inbound traffic and accepts
     /// every send: the Hub's drain task parks on `recv`, so the serve-over-link
     /// path comes up and winds down on cancel exactly like the UDP arms, without a
-    /// real transport.
-    struct ParkedLink;
+    /// real transport. `parked` fires once the drain task is parked.
+    #[derive(Default)]
+    struct ParkedLink {
+        parked: tokio::sync::Notify,
+    }
 
     #[async_trait::async_trait]
     impl DatagramLink for ParkedLink {
@@ -665,6 +668,7 @@ mod serve_selection_tests {
             Ok(())
         }
         async fn recv(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+            self.parked.notify_one();
             std::future::pending().await
         }
     }
@@ -678,11 +682,12 @@ mod serve_selection_tests {
             block1_size: None,
             qblock: QBlockTuning::default(),
         });
-        config.link = Some(Arc::new(ParkedLink));
+        let link = Arc::new(ParkedLink::default());
+        config.link = Some(link.clone());
         let token = CancellationToken::new();
         let server_token = token.clone();
         let handle = tokio::spawn(async move { serve(config, server_token).await });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        link.parked.notified().await;
         token.cancel();
         let joined = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
         assert!(joined.is_ok(), "link serve did not wind down");
@@ -693,7 +698,7 @@ mod serve_selection_tests {
     #[tokio::test]
     async fn link_with_http_wire_is_rejected() {
         let mut config = cfg(WireKind::Http);
-        config.link = Some(Arc::new(ParkedLink));
+        config.link = Some(Arc::new(ParkedLink::default()));
         let err = serve(config, CancellationToken::new()).await;
         assert!(
             matches!(err, Err(WireError::Serve(_))),
@@ -710,19 +715,15 @@ mod serve_selection_tests {
     // (proves the match arm is wired, not just that the enum exists).
     #[tokio::test]
     async fn coap_serve_binds_and_shuts_down() {
+        let config = cfg(WireKind::Coap {
+            block1_size: None,
+            max_message_size: None,
+        });
+        let bind = config.ingress_bind;
         let token = CancellationToken::new();
         let server_token = token.clone();
-        let handle = tokio::spawn(async move {
-            serve(
-                cfg(WireKind::Coap {
-                    block1_size: None,
-                    max_message_size: None,
-                }),
-                server_token,
-            )
-            .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let handle = tokio::spawn(async move { serve(config, server_token).await });
+        crate::transport::coap::wait_until_bound(bind).await;
         token.cancel();
         let joined = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
         assert!(joined.is_ok(), "coap serve did not wind down");
@@ -732,19 +733,15 @@ mod serve_selection_tests {
     // cancel (proves the match arm is wired, not just that the enum exists).
     #[tokio::test]
     async fn coap_qblock_serve_binds_and_shuts_down() {
+        let config = cfg(WireKind::CoapQBlock {
+            block1_size: None,
+            qblock: QBlockTuning::default(),
+        });
+        let bind = config.ingress_bind;
         let token = CancellationToken::new();
         let server_token = token.clone();
-        let handle = tokio::spawn(async move {
-            serve(
-                cfg(WireKind::CoapQBlock {
-                    block1_size: None,
-                    qblock: QBlockTuning::default(),
-                }),
-                server_token,
-            )
-            .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let handle = tokio::spawn(async move { serve(config, server_token).await });
+        crate::transport::coap::wait_until_bound(bind).await;
         token.cancel();
         let joined = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
         assert!(joined.is_ok(), "coap qblock serve did not wind down");

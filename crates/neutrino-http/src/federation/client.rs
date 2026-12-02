@@ -808,7 +808,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::federation::test_support::{dead_peer, spawn_stub};
+    use crate::test_support::{dead_peer, spawn_stub};
     use neutrino_engine::TxnIdGen;
 
     fn raw(json_str: &str) -> Box<RawJsonValue> {
