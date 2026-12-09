@@ -399,6 +399,7 @@ pub fn parse_event(
         // properties.
         rejected: false,
         soft_failed: false,
+        transaction_id: None,
         raw,
     })
 }

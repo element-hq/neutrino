@@ -15,8 +15,8 @@
 //!   `prev_state_events` from the current state-DAG heads back to the create
 //!   event), wire-verbatim so the joiner can recompute reference hashes and run
 //!   state resolution itself. No size cap (a large room must still be joinable).
-//! - `timeline` — the most recent timeline events, so the joiner has context
-//!   and the join event's `prev_events` resolve.
+//! - `timeline` — the most recent timeline events the joiner may see under
+//!   the room's history visibility, so the joiner has context.
 //! - `event` — our copy of the membership event, co-signed in signed mode.
 //!
 //! Idempotent: a re-sent `send_join` (our response was lost) re-applies the
@@ -31,9 +31,9 @@ use serde_json::value::RawValue as RawJsonValue;
 use crate::federation::{FedError, auth, co_sign_if_signed, map_apply_err};
 use crate::{AppState, Store, lock_app};
 
-/// Recent timeline events to include in the `send_join` response. The joiner
-/// backfills deeper history lazily via `/backfill`; this only needs to cover
-/// the join event's immediate `prev_events` plus a little context.
+/// Recent timeline events to consider for the `send_join` response, before
+/// history-visibility filtering. The joiner backfills deeper history lazily via
+/// `/backfill`; this only needs a little context.
 const TIMELINE_LIMIT: usize = 20;
 
 /// `send_join` (v2) response — MSC4242 shape. See the module docs.
@@ -146,9 +146,14 @@ pub(crate) async fn handle<S: Store>(
         .ok_or(FedError::RoomNotFound)?;
     let state_dag = collect_state_dag(&*store, &room_id, &state_fes).await?;
     let timeline_refs: Vec<&EventId> = timeline_fes.iter().map(|id| id.as_ref()).collect();
-    let timeline =
-        crate::federation::events_before_raw(&*store, &room_id, &timeline_refs, TIMELINE_LIMIT)
-            .await?;
+    let timeline = crate::federation::events_before_raw(
+        &*store,
+        &room_id,
+        &timeline_refs,
+        TIMELINE_LIMIT,
+        &origin,
+    )
+    .await?;
 
     Ok(Json(ResponseBody {
         state_dag,

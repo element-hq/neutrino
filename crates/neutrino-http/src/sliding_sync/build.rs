@@ -1,22 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use neutrino_event::event_view::ViewedEvent;
+use neutrino_room::visibility::Viewer;
 use neutrino_store::{
-    Direction, Event, Membership, ReadStatePos, ResolvedMembership, RoomAccountData,
-    StorageBackend, StorageError, StreamPos,
+    Direction, Event, Membership, PaginationToken, ReadStatePos, ResolvedMembership,
+    RoomAccountData, StorageBackend, StorageError, StreamPos,
 };
 use ruma::UInt;
 use ruma::api::client::sync::sync_events::msc4186::response;
 use ruma::api::client::sync::sync_events::msc4186::{Request, Response};
+use ruma::events::room::member::MembershipState;
 use ruma::events::{
     AnyRoomAccountDataEvent, AnyStrippedStateEvent, AnySyncStateEvent, AnySyncTimelineEvent,
     StateEventType,
 };
 use ruma::serde::Raw;
-use ruma::{OwnedRoomId, RoomId, UserId};
+use ruma::{EventId, OwnedRoomId, RoomId, UserId};
 use serde_json::value::RawValue;
 
 use super::conn::{Conn, ListCfg, RoomSent, SubCfg};
 use super::{SyncError, SyncResponse, SyncState, profiles, receipts};
+use crate::Store;
+use crate::visibility::VisibleEvents;
 
 /// One room's contribution to a response: the room, the state events it
 /// emitted (recorded on the connection so they are not re-sent) and the
@@ -67,7 +72,7 @@ const EMIT_STATE_STUBS: bool = false;
 ///    `conn.last_event_stream_pos`. **The actual `conn.pos` mutation is
 ///    deferred to `super::handle`** so the long-poll loop can call this
 ///    function multiple times per request and only commit one pos advance.
-pub(super) async fn build_response<S: StorageBackend>(
+pub(super) async fn build_response<S: Store>(
     state: &SyncState<S>,
     user_id: &UserId,
     req: &Request,
@@ -634,6 +639,18 @@ fn effective_range(range: Option<(usize, usize)>, total: usize) -> Option<(usize
     Some((a, b.min(total - 1)))
 }
 
+/// The [signed](StreamPos::signed) stream position of `event_id` in `room_id`.
+async fn signed_stream_pos<S: Store>(
+    state: &SyncState<S>,
+    room_id: &RoomId,
+    event_id: &EventId,
+) -> Result<i64, SyncError> {
+    match state.store.event_stream_pos(room_id, event_id).await? {
+        Some(pos) => Ok(pos.signed()),
+        None => Err(StorageError::Internal(format!("{event_id} has no stream position")).into()),
+    }
+}
+
 /// Produce one room's slice of the sync response, shaped by `member` (the
 /// user's resolved membership, which the caller files the room under).
 ///
@@ -659,7 +676,7 @@ fn effective_range(range: Option<(usize, usize)>, total: usize) -> Option<(usize
 /// caller-supplied slice of `events_after`), capped at `timeline_limit`.
 /// `limited = true` iff we capped.
 #[allow(clippy::too_many_arguments)] // each arg is genuinely distinct
-async fn build_room<S: StorageBackend>(
+async fn build_room<S: Store>(
     state: &SyncState<S>,
     user_id: &UserId,
     room_id: &OwnedRoomId,
@@ -692,17 +709,54 @@ async fn build_room<S: StorageBackend>(
         room.initial = Some(true);
     }
 
+    // A user who left or was banned sees the timeline up to their departure.
+    let departure = match member
+        .as_ref()
+        .filter(|r| matches!(r.membership, Membership::Leave | Membership::Ban))
+    {
+        Some(r) => Some((
+            &r.event.event_id,
+            signed_stream_pos(state, room_id, &r.event.event_id).await?,
+        )),
+        None => None,
+    };
+    let viewer = Viewer::for_user(
+        user_id.to_owned(),
+        member
+            .as_ref()
+            .map(|r| MembershipState::from(r.membership.as_str()))
+            .as_ref(),
+    );
+
     // ---- Timeline ----
     let (timeline_events, prev_batch_str, limited) = if is_initial_for_room {
+        // Backward `from` is inclusive, so the page ends with the departure.
+        let from = departure.map(|(_, pos)| PaginationToken(pos));
         let (mut events, prev_batch_token) = state
             .store
-            .room_messages(room_id, None, None, Direction::Backward, cfg.timeline_limit)
+            .room_messages(room_id, from, None, Direction::Backward, cfg.timeline_limit)
             .await?;
         events.reverse();
         let limited = prev_batch_token.is_some();
         let token = prev_batch_token.map(|t| t.0.to_string());
         (events, token, limited)
     } else {
+        // The delta is in stream order. A departure outside it either precedes
+        // all of it or follows all of it.
+        let room_delta = match (departure, room_delta.first()) {
+            (Some((leave, leave_pos)), Some(first)) => {
+                match room_delta.iter().position(|e| &e.event_id == leave) {
+                    Some(at) => &room_delta[..=at],
+                    None if signed_stream_pos(state, room_id, &first.event_id).await?
+                        > leave_pos =>
+                    {
+                        &[]
+                    }
+                    None => room_delta,
+                }
+            }
+            _ => room_delta,
+        };
         let total_new = room_delta.len();
         let (events, limited) = if total_new > cfg.timeline_limit {
             // Drop the older events that don't fit; client backfills via
@@ -714,9 +768,18 @@ async fn build_room<S: StorageBackend>(
         };
         (events, None, limited)
     };
+    let timeline_events = state.store.visible_to(viewer, timeline_events).await?;
 
-    let timeline_raw: Vec<Raw<AnySyncTimelineEvent>> =
-        timeline_events.iter().map(Into::into).collect();
+    let timeline_raw: Vec<Raw<AnySyncTimelineEvent>> = timeline_events
+        .iter()
+        .map(|event| {
+            ViewedEvent {
+                event,
+                viewer: user_id,
+            }
+            .into()
+        })
+        .collect();
     room.timeline = timeline_raw;
     room.prev_batch = prev_batch_str;
     room.limited = limited;
@@ -1214,6 +1277,103 @@ mod unit_tests {
     }
 
     #[tokio::test]
+    async fn build_room_ends_a_departed_users_timeline_at_the_departure() {
+        // Nothing sent after a kick reaches the kicked user, on the room's
+        // first emission or in a later delta.
+        let (store, _tmp) = fresh_store().await;
+        let user = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let room = room_id!("!hosted:example.org");
+        setup_joined_room(&store, room, user).await;
+        let message = |ts: u64, body: &str| {
+            make_event_from_json(
+                room,
+                "m.room.message",
+                None,
+                bob,
+                ts,
+                serde_json::json!({
+                    "room_id": room.as_str(),
+                    "type": "m.room.message",
+                    "sender": bob.as_str(),
+                    "origin_server_ts": ts,
+                    "content": {"msgtype": "m.text", "body": body},
+                }),
+            )
+        };
+        let before = message(10, "before");
+        let kick = make_event_from_json(
+            room,
+            "m.room.member",
+            Some(user.as_str()),
+            bob,
+            20,
+            serde_json::json!({
+                "room_id": room.as_str(),
+                "type": "m.room.member",
+                "state_key": user.as_str(),
+                "sender": bob.as_str(),
+                "origin_server_ts": 20,
+                "content": {"membership": "leave"},
+            }),
+        );
+        let after = message(30, "after");
+        for event in [&before, &kick, &after] {
+            store.persist_event(event, &[]).await.unwrap();
+        }
+        let state = SyncState::new(store.clone(), no_shutdown());
+        let cfg = CombinedCfg {
+            timeline_limit: 5,
+            required_state: Vec::new(),
+            bump_stamp: 0,
+        };
+        let timeline_ids = |room_out: &super::response::Room| -> Vec<String> {
+            room_out
+                .timeline
+                .iter()
+                .filter_map(|e| e.get_field::<String>("event_id").ok().flatten())
+                .collect()
+        };
+
+        let member = store.resolved_member_event(room, user).await.unwrap();
+        let (initial, _, _) = build_room(
+            &state,
+            user,
+            &room.to_owned(),
+            member,
+            &cfg,
+            true,
+            false,
+            true,
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("the left room is emitted");
+        let ids = timeline_ids(&initial);
+        assert!(ids.contains(&before.event_id.to_string()), "{ids:?}");
+        assert_eq!(ids.last(), Some(&kick.event_id.to_string()));
+
+        let member = store.resolved_member_event(room, user).await.unwrap();
+        let delta = build_room(
+            &state,
+            user,
+            &room.to_owned(),
+            member,
+            &cfg,
+            false,
+            false,
+            false,
+            std::slice::from_ref(&after),
+            Some(&RoomSent::default()),
+        )
+        .await
+        .unwrap();
+        assert!(delta.is_none_or(|(room_out, _, _)| timeline_ids(&room_out).is_empty()));
+    }
+
+    #[tokio::test]
     async fn build_room_emits_the_drained_delta_after_a_mid_build_kick() {
         // A message is drained for a room the connection already knows, then
         // a kick lands before the room is built. The room is still emitted
@@ -1374,6 +1534,7 @@ mod unit_tests {
             auth_events: Vec::new(),
             rejected: false,
             soft_failed: false,
+            transaction_id: None,
             raw: serde_json::value::to_raw_value(&serde_json::json!({
                 "type": "m.room.name",
                 "state_key": "",

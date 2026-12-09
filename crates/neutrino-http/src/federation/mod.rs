@@ -13,9 +13,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use neutrino_room::visibility::{Side, Viewer};
 use neutrino_store::StorageError;
 use serde_json::json;
 use thiserror::Error;
+
+use crate::visibility::VisibleEvents;
 
 pub(crate) mod auth;
 pub(crate) mod backfill;
@@ -148,16 +151,25 @@ impl IntoResponse for FedError {
 }
 
 /// Walk `prev_events` back from `heads` (seeds included, newest-first, capped at
-/// `limit`) and return the events' wire bytes verbatim. Shared by `/backfill`
-/// and `send_join`'s `timeline` (both want "recent PDUs as raw bytes").
+/// `limit`) and return the wire bytes, verbatim, of the events `server` may
+/// see. Shared by `/backfill` and `send_join`'s `timeline` (both want "recent
+/// PDUs as raw bytes").
 pub(crate) async fn events_before_raw(
-    store: &impl neutrino_store::DagStore,
+    store: &(impl neutrino_store::DagStore + neutrino_store::WithStateProvider),
     room_id: &ruma::RoomId,
     heads: &[&ruma::EventId],
     limit: usize,
+    server: &ruma::ServerName,
 ) -> Result<Vec<Box<serde_json::value::RawValue>>, neutrino_store::StorageError> {
+    let events = store.events_before(room_id, heads, limit).await?;
     Ok(store
-        .events_before(room_id, heads, limit)
+        .visible_to(
+            Viewer::Server {
+                name: server.to_owned(),
+                side: Side::After,
+            },
+            events,
+        )
         .await?
         .into_iter()
         .map(|e| e.raw)

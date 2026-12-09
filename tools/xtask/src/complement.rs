@@ -7,7 +7,7 @@
 //! for neutrino's own tests (`tests/`, run with `--in-repo`), and
 //! `allowlist.txt`. Upstream tests come from `COMPLEMENT_DIR` if set, else a
 //! `matrix-org/complement` archive at `COMPLEMENT_REF` (default `main`) fetched
-//! into `./complement-<ref>/`; only `./tests/csapi/...` is run.
+//! into `./complement-<ref>/`; only the packages in [`UPSTREAM_PACKAGES`] are run.
 //!
 //! Each allowlist entry (non-blank, non-`#` line) runs as its own
 //! `go test -run <entry>` and failures are aggregated. Trailing args are
@@ -24,6 +24,8 @@ use crate::sh::{self, Cmd};
 
 const DEFAULT_REF: &str = "main";
 const DEFAULT_IMAGE: &str = "neutrino:complement";
+/// Upstream packages that allowlist entries may name tests from.
+const UPSTREAM_PACKAGES: [&str; 2] = ["./tests", "./tests/csapi"];
 
 #[derive(Args)]
 pub struct ComplementArgs {
@@ -143,7 +145,7 @@ pub fn run(args: &ComplementArgs) -> Result<(), sh::Error> {
         eprintln!("Running ad-hoc test selection (allowlist bypassed)");
         return go_test(&complement_dir, &image)
             .args(args.extra.iter().cloned())
-            .arg("./tests/csapi/...")
+            .args(UPSTREAM_PACKAGES)
             .run();
     }
 
@@ -165,7 +167,7 @@ pub fn run(args: &ComplementArgs) -> Result<(), sh::Error> {
         let res = go_test(&complement_dir, &image)
             .args(["-run", &entry])
             .args(args.extra.iter().cloned())
-            .arg("./tests/csapi/...")
+            .args(UPSTREAM_PACKAGES)
             .run();
         if res.is_err() {
             failed.push(entry);

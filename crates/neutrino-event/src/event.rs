@@ -14,7 +14,7 @@
 //!
 //! Server-computed fields that live on the struct but not in `raw`:
 //! `event_id`, `room_id` (create events only), `auth_events`, `rejected`,
-//! `soft_failed`.
+//! `soft_failed`, `transaction_id`.
 
 use ruma::{OwnedEventId, OwnedRoomId, OwnedUserId};
 use serde_json::value::RawValue;
@@ -67,6 +67,11 @@ pub struct Event {
     /// events are soft-failed (state events that pass step 3 are accepted
     /// as-is). Server-computed, not on the v12 wire.
     pub soft_failed: bool,
+
+    /// The client transaction id the sender's `PUT /send` carried, for an
+    /// event this server built for a local client. Server-computed, not on
+    /// the v12 wire.
+    pub transaction_id: Option<String>,
 
     /// Canonical wire bytes — what gets hashed, federated, and stored.
     pub raw: Box<RawValue>,

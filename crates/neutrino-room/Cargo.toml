@@ -5,7 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
-ruma.workspace = true
+ruma = { workspace = true, features = ["events"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

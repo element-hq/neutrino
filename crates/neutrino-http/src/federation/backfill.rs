@@ -6,8 +6,9 @@
 //! `origin_server_ts` (see [`ResponseBody`]).
 //!
 //! Reuses `DagStore::events_before` (the seeds-included reverse-chronological
-//! priority-queue walk) rather than a dedicated storage method. No
-//! history-visibility / redaction filtering. The `X-Matrix` origin is
+//! priority-queue walk) rather than a dedicated storage method. Events the
+//! requesting server may not see under the room's history visibility are
+//! omitted, not redacted, to save bandwidth. The `X-Matrix` origin is
 //! authenticated and member-only scoped (see handler).
 
 use axum::{
@@ -71,7 +72,8 @@ pub(crate) struct ResponseBody {
 /// 5. Pre-filter `v` to the seeds we actually hold (so an unknown seed is
 ///    skipped, not a 500 — `events_before` rejects unknown seeds).
 /// 6. Walk back via `DagStore::events_before` (seeds included, newest-first).
-/// 7. Ship `Event.raw` verbatim inside the transaction envelope.
+/// 7. Drop the events `caller` may not see.
+/// 8. Ship `Event.raw` verbatim inside the transaction envelope.
 pub(crate) async fn handle<S: Store>(
     State(state): State<AppState<S>>,
     Path(room_id): Path<String>,
@@ -152,7 +154,8 @@ pub(crate) async fn handle<S: Store>(
     // peer.
     let known_refs: Vec<&EventId> = known.iter().map(|id| id.as_ref()).collect();
     let pdus: Vec<Box<RawJsonValue>> =
-        crate::federation::events_before_raw(&*store, &room_id, &known_refs, limit).await?;
+        crate::federation::events_before_raw(&*store, &room_id, &known_refs, limit, &caller)
+            .await?;
 
     Ok(Json(ResponseBody { pdus }))
 }

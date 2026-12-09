@@ -250,6 +250,7 @@ mod tests {
             auth_events: Vec::new(),
             rejected: false,
             soft_failed: false,
+            transaction_id: None,
             raw: serde_json::value::to_raw_value(&raw).expect("raw"),
         }
     }

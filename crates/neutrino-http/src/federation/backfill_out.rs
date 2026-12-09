@@ -1,6 +1,7 @@
 //! One outbound `/backfill` round: pick a joined peer, request older PDUs from
-//! our backward extremities, persist the fresh, correct-room ones as history.
-//! Best-effort — every fault logs and yields 0; the next pagination retries.
+//! the backward extremities bordering history we may see, persist the fresh,
+//! correct-room ones as history. Best-effort — every fault logs and yields 0;
+//! the next pagination retries.
 //!
 //! Ties together the storage primitives
 //! ([`backward_extremities`](neutrino_store::DagStore::backward_extremities),
@@ -9,12 +10,16 @@
 //! [`persist_historical_event`](neutrino_store::EventStore::persist_historical_event))
 //! with the outbound [`FederationClient::backfill`] client call.
 
+use std::collections::{BTreeSet, HashMap};
+
 use neutrino_event::EventPolicy;
-use neutrino_store::StorageBackend;
-use ruma::RoomId;
-use tracing::{info, warn};
+use neutrino_room::visibility::{Side, Viewer};
+use neutrino_store::{StorageBackend, StorageError, WithStateProvider};
+use ruma::{OwnedEventId, RoomId, ServerName};
+use tracing::{debug, info, warn};
 
 use crate::federation::client::FederationClient;
+use crate::visibility::VisibleEvents;
 
 /// Synapse parity: cap the number of seeds we send so the `/backfill` URI's
 /// repeated `v` params stay bounded regardless of how forked the room is.
@@ -27,15 +32,19 @@ const MAX_SEEDS: usize = 5;
 // `persist_pdus` → `FederationClient::backfill`); its production caller is the
 // backward-underflow trigger in the `/messages` handler (`messages.rs`).
 pub(crate) async fn backfill_once(
-    store: &impl StorageBackend,
+    store: &(impl StorageBackend + WithStateProvider),
     client: &FederationClient,
     policy: &EventPolicy,
     own_server: &str,
     room_id: &RoomId,
     limit: u32,
 ) -> usize {
-    let seeds = match store.backward_extremities(room_id).await {
-        Ok(s) if !s.is_empty() => s.into_iter().take(MAX_SEEDS).collect::<Vec<_>>(),
+    let Ok(own) = <&ServerName>::try_from(own_server) else {
+        warn!(target: "neutrino_http", %room_id, own_server, "backfill: own server name is invalid");
+        return 0;
+    };
+    let seeds = match visible_seeds(store, own, room_id).await {
+        Ok(s) if !s.is_empty() => s,
         Ok(_) => return 0,
         Err(e) => {
             warn!(target: "neutrino_http", %room_id, error = %e, "backfill: backward-extremity read failed");
@@ -64,6 +73,40 @@ pub(crate) async fn backfill_once(
         }
     }
     0
+}
+
+/// Up to [`MAX_SEEDS`] backward extremities bordering history `own` may see.
+/// An extremity's own state is unknown until it is fetched, so it is judged on
+/// the state before each event that follows it.
+async fn visible_seeds(
+    store: &(impl StorageBackend + WithStateProvider),
+    own: &ServerName,
+    room_id: &RoomId,
+) -> Result<Vec<OwnedEventId>, StorageError> {
+    let successors = store.backward_extremity_successors(room_id).await?;
+    if successors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing_prevs: HashMap<OwnedEventId, Vec<OwnedEventId>> = HashMap::new();
+    let mut events = Vec::with_capacity(successors.len());
+    for successor in successors {
+        missing_prevs.insert(successor.event.event_id.clone(), successor.missing_prevs);
+        events.push(successor.event);
+    }
+    let viewer = Viewer::Server {
+        name: own.to_owned(),
+        side: Side::Before,
+    };
+    let visible = store.visible_to(viewer, events).await?;
+    let seeds: BTreeSet<&OwnedEventId> = visible
+        .iter()
+        .filter_map(|event| missing_prevs.get(&event.event_id))
+        .flatten()
+        .collect();
+    if seeds.is_empty() {
+        debug!(target: "neutrino_http", %room_id, "backfill: no backward extremity borders visible history");
+    }
+    Ok(seeds.into_iter().take(MAX_SEEDS).cloned().collect())
 }
 
 /// Persist the fresh, correct-room PDUs from one `/backfill` response, returning
@@ -377,6 +420,97 @@ mod tests {
         .await;
         assert_eq!(n, 1, "one fresh, correct-room PDU is persisted");
         assert_eq!(stub.hits(), 1, "the peer was queried once");
+    }
+
+    /// A room the stub's server created under `visibility`, which our alice
+    /// joined on its state head while her join's timeline parent was never
+    /// fetched: her join is the only event following a backward extremity.
+    async fn room_joined_without_history(
+        store: &SqliteStore,
+        peer: &OwnedUserId,
+        visibility: &str,
+    ) -> OwnedRoomId {
+        let create = create_event(peer);
+        let room_id = create.room_id.clone();
+        let join = member_join(&room_id, &create.event_id, peer);
+        let history_visibility = EventBuilder::new(
+            peer.clone(),
+            "m.room.history_visibility".to_owned(),
+            neutrino_event::base_version().clone(),
+        )
+        .room_id(room_id.clone())
+        .state_key(String::new())
+        .content(json!({ "history_visibility": visibility }))
+        .prev_events(vec![join.event_id.clone()])
+        .prev_state_events(vec![join.event_id.clone()])
+        .build()
+        .expect("build history_visibility");
+        let own_join = EventBuilder::new(
+            alice(),
+            "m.room.member".to_owned(),
+            neutrino_event::base_version().clone(),
+        )
+        .room_id(room_id.clone())
+        .state_key(alice().to_string())
+        .content(json!({ "membership": "join" }))
+        .prev_events(vec![
+            event_id!("$unheld_parent:remote.example.org").to_owned(),
+        ])
+        .prev_state_events(vec![history_visibility.event_id.clone()])
+        .build()
+        .expect("build own join");
+        store
+            .create_room(&create, &[join, history_visibility])
+            .await
+            .expect("create");
+        store
+            .persist_event(&own_join, &[])
+            .await
+            .expect("persist own join");
+        room_id
+    }
+
+    #[tokio::test]
+    async fn backfill_once_skips_history_hidden_by_visibility() {
+        let (store, _dir) = fresh_store().await;
+        let (stub, dest) = PeerStub::spawn().await;
+        let room_id = room_joined_without_history(&store, &user_on(&dest), "joined").await;
+        let client = FederationClient::new(OWN.to_owned(), None);
+
+        let n = backfill_once(
+            &*store,
+            &client,
+            &EventPolicy::trusted_network(),
+            OWN,
+            &room_id,
+            10,
+        )
+        .await;
+        assert_eq!(n, 0);
+        assert_eq!(
+            stub.hits(),
+            0,
+            "history before our join is hidden -> peer never queried"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_once_fetches_shared_history_before_our_join() {
+        let (store, _dir) = fresh_store().await;
+        let (stub, dest) = PeerStub::spawn().await;
+        let room_id = room_joined_without_history(&store, &user_on(&dest), "shared").await;
+        let client = FederationClient::new(OWN.to_owned(), None);
+
+        backfill_once(
+            &*store,
+            &client,
+            &EventPolicy::trusted_network(),
+            OWN,
+            &room_id,
+            10,
+        )
+        .await;
+        assert_eq!(stub.hits(), 1, "shared history is visible -> peer queried");
     }
 
     #[tokio::test]

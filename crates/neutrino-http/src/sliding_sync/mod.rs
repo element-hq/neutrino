@@ -47,7 +47,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use neutrino_event::event_view::StateEventConversionError;
-use neutrino_store::{Membership, StorageBackend, StorageError};
+use neutrino_store::{Membership, StorageError};
 use ruma::OneTimeKeyAlgorithm;
 use ruma::OwnedRoomId;
 use ruma::UInt;
@@ -188,7 +188,7 @@ pub struct SyncResponse {
 ///    e2ee/to_device echoes the client opted into, then snapshot the final
 ///    response into `Conn::last_response` so any retry returns the same
 ///    bytes.
-pub async fn handle<S: StorageBackend>(
+pub async fn handle<S: crate::Store>(
     state: &SyncState<S>,
     user_id: &UserId,
     req: msc4186::Request,

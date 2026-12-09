@@ -81,10 +81,22 @@ CREATE TABLE events (
     -- "accepted, not soft-failed" case. See `Event.soft_failed` in
     -- `neutrino-event`.
     soft_failed       INTEGER NOT NULL DEFAULT 0
-        CHECK (soft_failed IN (0, 1))
+        CHECK (soft_failed IN (0, 1)),
+    -- The client transaction id of an event built for a local client's
+    -- `PUT /send`; NULL for every other event. See `Event.transaction_id`
+    -- in `neutrino-event`.
+    txn_id            TEXT
 ) STRICT;
 
 CREATE INDEX ix_events_room_stream ON events(room_id, stream_pos);
+
+-- A transaction id names one event per sender, room and event type (the
+-- `PUT /send` path): a retried request resolves to the event the first
+-- attempt persisted.
+-- Keyed by sender rather than device: every session `/login` creates for a
+-- user reports the same device id.
+CREATE UNIQUE INDEX ix_events_txn
+    ON events(room_id, sender, event_type, txn_id) WHERE txn_id IS NOT NULL;
 
 -- Supporting UNIQUE index for the composite FK on `current_state` below.
 -- `event_id` alone is already UNIQUE, so any superset of columns including

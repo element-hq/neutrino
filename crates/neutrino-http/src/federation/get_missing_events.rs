@@ -3,9 +3,13 @@
 //! Pure read over `DagStore::missing_events`, scoped to callers whose
 //! network-attested `X-Matrix` origin is in the room (403 otherwise).
 //!
-//! Spec deviations: `min_depth` is accepted but ignored (no depth column), and
-//! there is no `m.room.history_visibility` filter — a member peer can read
-//! history from before it joined.
+//! Timeline events the requesting server may not see under the room's history
+//! visibility are omitted, to save bandwidth: the ancestors of the timeline
+//! walk and the anti-entropy `latest_events` heads alike. The MSC4242
+//! state-DAG walk is served whole, because a peer needs every state event to
+//! authorise.
+//!
+//! Spec deviation: `min_depth` is accepted but ignored (no depth column).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -21,7 +25,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 use serde_json::value::RawValue as RawJsonValue;
 
+use neutrino_room::visibility::{Side, Viewer};
+
 use crate::federation::{FedError, auth};
+use crate::visibility::VisibleEvents;
 use crate::{AppState, Store, lock_app};
 
 /// Spec default for `limit` when the client omits it.
@@ -150,7 +157,8 @@ pub(crate) struct ResponseBody {
 ///    has no depth column. See `RequestBody._min_depth` doc.
 /// 5. Call `DagStore::missing_events`.
 /// 6. Build response from `Event.raw` verbatim (no enrichment): the timeline
-///    walk reversed to oldest-first, the state-DAG walk in its hop order.
+///    walk reversed to oldest-first without the events the caller may not see,
+///    the state-DAG walk in its hop order.
 /// 7. Storage errors → 500 M_UNKNOWN via `FedError::Storage`.
 pub(crate) async fn handle<S: Store>(
     State(state): State<AppState<S>>,
@@ -226,6 +234,15 @@ pub(crate) async fn handle<S: Store>(
     let ancestors = store
         .missing_events(&room_id, &latest, &earliest, limit, body.state_dag.0)
         .await?;
+    let viewer = Viewer::Server {
+        name: origin,
+        side: Side::After,
+    };
+    let ancestors = if body.state_dag.0 {
+        ancestors
+    } else {
+        store.visible_to(viewer.clone(), ancestors).await?
+    };
 
     // (6) — wire bytes verbatim. The timeline walk yields newest-first and is
     // reversed to the topological (oldest-first) order federation receivers
@@ -248,14 +265,22 @@ pub(crate) async fn handle<S: Store>(
     // and existence-filters; dedup against the ancestors (a head may be an
     // ancestor of another head). `get_events` looks up by ID across all rooms,
     // so scope to this room — otherwise a caller could name event IDs from a
-    // room it isn't in and exfiltrate them (the ancestor walk above is already
-    // room-scoped via `missing_events`).
+    // room it isn't in and exfiltrate them. The caller names the heads, so
+    // they are filtered like the walk: any held event may be named.
     if body.include_latest_events {
-        for ev in store.get_events(&latest).await? {
-            if ev.room_id == room_id && seen.insert(ev.event_id.clone()) {
-                events.push(ev.raw);
-            }
-        }
+        let heads: Vec<_> = store
+            .get_events(&latest)
+            .await?
+            .into_iter()
+            .filter(|ev| ev.room_id == room_id && seen.insert(ev.event_id.clone()))
+            .collect();
+        events.extend(
+            store
+                .visible_to(viewer, heads)
+                .await?
+                .into_iter()
+                .map(|e| e.raw),
+        );
     }
 
     Ok(Json(ResponseBody { events }))

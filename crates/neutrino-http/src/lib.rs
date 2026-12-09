@@ -24,7 +24,7 @@ use neutrino_room::provider::InMemoryStateProvider;
 use neutrino_room::room_core::{Effect, RoomCore};
 use neutrino_store::{IdentityStore, StorageBackend, WithStateProvider};
 use ruma::api::client::sync::sync_events::msc4186;
-use ruma::events::AnyTimelineEvent;
+use ruma::events::{AnyInitialStateEvent, AnyTimelineEvent, StateEventType};
 use ruma::profile::ProfileFieldName;
 use ruma::serde::Raw;
 use ruma::{OwnedRoomId, OwnedUserId};
@@ -42,7 +42,9 @@ mod legacy_sync;
 mod membership;
 mod messages;
 mod read_state;
+mod room_event;
 mod sliding_sync;
+mod visibility;
 
 #[cfg(feature = "multi-user-shim")]
 mod multi_user;
@@ -683,6 +685,14 @@ fn client_routes<S: Store>() -> Router<AppState<S>> {
             get(messages::get_messages),
         )
         .route(
+            "/_matrix/client/r0/rooms/{room_id}/messages",
+            get(messages::get_messages),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/event/{event_id}",
+            get(room_event::get_event),
+        )
+        .route(
             "/_matrix/client/v3/rooms/{room_id}/send/{type}/{msg_id}",
             put(put_event),
         )
@@ -749,6 +759,10 @@ fn client_routes<S: Store>() -> Router<AppState<S>> {
         )
         .route("/_matrix/client/v3/pushers/set", post(pushers_set))
         .route("/_matrix/client/v3/capabilities", get(get_capabilities))
+        .route(
+            "/_matrix/client/v3/directory/list/room/{room_id}",
+            get(get_room_visibility).put(put_room_visibility),
+        )
 }
 
 fn federation_routes<S: Store>() -> Router<AppState<S>> {
@@ -1722,6 +1736,14 @@ async fn create_room<S: Store>(
     }
 }
 
+/// How many create events createRoom builds before giving up on finding an
+/// unused room id.
+const CREATE_ROOM_ATTEMPTS: u32 = 5;
+
+/// The range, in milliseconds, of the random delay before createRoom rebuilds
+/// a create event whose room id is taken.
+const CREATE_ROOM_RETRY_DELAY_MS: std::ops::RangeInclusive<u64> = 1..=10;
+
 /// The createRoom logic proper, run detached from the request by [`create_room`].
 async fn run_create_room<S: Store>(
     state: &AppState<S>,
@@ -1738,16 +1760,44 @@ async fn run_create_room<S: Store>(
     };
 
     // Build the spec-mandated initial-state batch (create → join →
-    // power_levels → join_rules, plus name/topic when requested). Each event
-    // is built on the running heads, server-side `auth_events` selected, and
-    // verified through `RoomCore::apply_pdu` before it's persisted — see
-    // `build_initial_events`. Any failure here is a server bug (the events are
-    // server-authored), so it maps to 500. Only *local* invitees are baked into
-    // the batch; remote invitees are federated separately below.
+    // power_levels → join_rules → history_visibility, plus name/topic when
+    // requested). Each event is built on the running heads, server-side
+    // `auth_events` selected, and verified through `RoomCore::apply_pdu` before
+    // it's persisted — see `build_initial_events`. Only *local* invitees are
+    // baked into the batch; remote invitees are federated separately below.
     let display_name = local_display_name(&*store).await;
-    let (create, initial) =
-        match build_initial_events(&sender, body, &own_server, &display_name, &policy) {
-            Ok(batch) => batch,
+    let mut attempt = 1;
+    let room_id = loop {
+        let (create, initial) =
+            match build_initial_events(&sender, body, &own_server, &display_name, &policy) {
+                Ok(batch) => batch,
+                Err(e) => {
+                    let (status, errcode) = e.status();
+                    return error_response(status, errcode, &e.to_string());
+                }
+            };
+
+        // The store requires `create_room` to register the room before any
+        // `persist_event` calls succeed. The create event lands via the trait's
+        // dedicated path; the rest of the batch comes through alongside as
+        // `initial_events` so the whole thing is one transaction. The chain is
+        // linear, so `create_room`'s `last()` forward-extremity seeding is correct.
+        match store.create_room(&create, &initial).await {
+            Ok(()) => break create.room_id,
+            // A room id is the hash of its create event, so an identical
+            // request within the same millisecond names an existing room. A
+            // rebuild after a random delay stamps a different timestamp, and
+            // the randomness spreads out concurrent requests that collided.
+            Err(_)
+                if attempt < CREATE_ROOM_ATTEMPTS
+                    && matches!(store.room_exists(&create.room_id).await, Ok(true)) =>
+            {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(rand::random_range(
+                    CREATE_ROOM_RETRY_DELAY_MS,
+                )))
+                .await;
+            }
             Err(e) => {
                 return error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1755,21 +1805,8 @@ async fn run_create_room<S: Store>(
                     &e.to_string(),
                 );
             }
-        };
-    let room_id = create.room_id.clone();
-
-    // The store requires `create_room` to register the room before any
-    // `persist_event` calls succeed. The create event lands via the trait's
-    // dedicated path; the rest of the batch comes through alongside as
-    // `initial_events` so the whole thing is one transaction. The chain is
-    // linear, so `create_room`'s `last()` forward-extremity seeding is correct.
-    if let Err(e) = store.create_room(&create, &initial).await {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "M_UNKNOWN",
-            &e.to_string(),
-        );
-    }
+        }
+    };
 
     // Federate each *remote* invitee via the dedicated `/invite` handshake — a
     // remote user's server isn't in the room yet, so it's not in the joined-set
@@ -1814,9 +1851,7 @@ fn invite_targets(sender: &OwnedUserId, body: &Value) -> Vec<OwnedUserId> {
         .collect()
 }
 
-/// Error building the createRoom initial-state batch. Every event is
-/// server-authored, so any failure is an internal bug rather than client
-/// input — all variants surface as 500.
+/// Error building the createRoom initial-state batch.
 #[derive(Debug, thiserror::Error)]
 enum CreateRoomError {
     #[error("building initial event: {0}")]
@@ -1828,6 +1863,102 @@ enum CreateRoomError {
     /// unreachable in practice, surfaced rather than panicked on.
     #[error("initial event produced no persist effect")]
     NotApplied,
+    #[error("malformed initial_state: {0}")]
+    InitialState(#[from] serde_json::Error),
+    /// An event built from client-supplied `initial_state` content failed
+    /// validation.
+    #[error("invalid initial_state event: {0}")]
+    InvalidContent(FormatError),
+    /// Client-supplied `initial_state` content could not be applied.
+    #[error("invalid initial_state: {0}")]
+    InvalidState(CoreError),
+    /// The auth rules rejected an initial event; only client-supplied
+    /// `initial_state` content can cause this.
+    #[error("auth rules rejected the initial {0} event")]
+    Rejected(String),
+    /// An `initial_state` join rule neutrino does not implement.
+    #[error("unsupported join rule {0}")]
+    UnsupportedJoinRule(String),
+}
+
+impl CreateRoomError {
+    /// Attributes a failure to build or apply an event from client-supplied
+    /// content to the client.
+    fn client_supplied(self) -> Self {
+        match self {
+            Self::Build(e) => Self::InvalidContent(e),
+            Self::Apply(e) => Self::InvalidState(e),
+            other => other,
+        }
+    }
+
+    fn status(&self) -> (StatusCode, &'static str) {
+        match self {
+            Self::InitialState(_) | Self::InvalidContent(_) => {
+                (StatusCode::BAD_REQUEST, "M_BAD_JSON")
+            }
+            Self::InvalidState(_) | Self::Rejected(_) | Self::UnsupportedJoinRule(_) => {
+                (StatusCode::BAD_REQUEST, "M_INVALID_ROOM_STATE")
+            }
+            Self::Build(_) | Self::Apply(_) | Self::NotApplied => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "M_UNKNOWN")
+            }
+        }
+    }
+}
+
+/// The state event types a createRoom `initial_state` entry may set: those
+/// neutrino implements. Entries of any other type are ignored.
+const INITIAL_STATE_TYPES: [StateEventType; 5] = [
+    StateEventType::RoomPowerLevels,
+    StateEventType::RoomJoinRules,
+    StateEventType::RoomHistoryVisibility,
+    StateEventType::RoomName,
+    StateEventType::RoomTopic,
+];
+
+/// Join rules of restricted rooms, which neutrino does not implement.
+const UNSUPPORTED_JOIN_RULES: [&str; 2] = ["restricted", "knock_restricted"];
+
+/// The content of each honoured `initial_state` entry of a createRoom body, by
+/// event type. A later entry of a type replaces an earlier one. Every type in
+/// [`INITIAL_STATE_TYPES`] has an empty state key, which validating the entry
+/// enforces.
+struct InitialState(HashMap<StateEventType, Value>);
+
+impl InitialState {
+    fn from_body(body: &Value) -> Result<Self, CreateRoomError> {
+        let entries: Vec<Raw<AnyInitialStateEvent>> = match body.get("initial_state") {
+            Some(entries) => serde_json::from_value(entries.clone())?,
+            None => Vec::new(),
+        };
+        let mut contents = HashMap::new();
+        for entry in entries {
+            let Some(event_type) = entry.get_field::<StateEventType>("type")? else {
+                continue;
+            };
+            if !INITIAL_STATE_TYPES.contains(&event_type) {
+                continue;
+            }
+            // Validates the content and state key against the type.
+            entry.deserialize()?;
+            let content = entry
+                .get_field::<Value>("content")?
+                .unwrap_or_else(|| json!({}));
+            if event_type == StateEventType::RoomJoinRules
+                && let Some(rule) = content.get("join_rule").and_then(Value::as_str)
+                && UNSUPPORTED_JOIN_RULES.contains(&rule)
+            {
+                return Err(CreateRoomError::UnsupportedJoinRule(rule.to_owned()));
+            }
+            contents.insert(event_type, content);
+        }
+        Ok(Self(contents))
+    }
+
+    fn take(&mut self, event_type: &StateEventType) -> Option<Value> {
+        self.0.remove(event_type)
+    }
 }
 
 /// Pull the persisted (`auth_events`-stamped) event out of `apply_pdu`'s
@@ -1851,10 +1982,13 @@ fn persisted_event(effects: Vec<Effect>) -> Result<Arc<Event>, CreateRoomError> 
 /// before it's persisted. The chain is linear (each event sits on the single
 /// current head), so the last event is the sole head of both DAGs.
 ///
-/// `join_rules` is taken from the request's `preset` (or `visibility` when no
-/// preset is given — see [`join_rule_for`]); `history_visibility` is `shared`,
-/// which every standard preset agrees on. Aliases, guest access, and arbitrary
-/// `initial_state` / `power_level_content_override` overrides are not honoured.
+/// An `initial_state` entry of a type in [`INITIAL_STATE_TYPES`] replaces the
+/// default event of that type; the `name` and `topic` keys in turn replace
+/// `initial_state`. By default `join_rules` is taken from the request's
+/// `preset` (or `visibility` when no preset is given — see [`join_rule_for`])
+/// and `history_visibility` is `shared`, which every standard preset agrees
+/// on. Aliases, guest access, and `power_level_content_override` are not
+/// honoured.
 fn build_initial_events(
     sender: &OwnedUserId,
     body: &Value,
@@ -1873,6 +2007,8 @@ fn build_initial_events(
         .content(create_content(sender, body, &version))
         .signer(policy.signer().cloned())
         .build()?;
+
+    let mut initial_state = InitialState::from_body(body)?;
 
     let mut room = RoomCore::new(create.room_id.clone(), version);
     let mut provider = InMemoryStateProvider::new();
@@ -1893,6 +2029,9 @@ fn build_initial_events(
             // onto the event it hands back via `Persist` — persist *that*, not
             // the pre-apply build output (which has empty auth_events).
             let stored = persisted_event(room.apply_pdu(ev, &provider)?)?;
+            if stored.rejected {
+                return Err(CreateRoomError::Rejected(event_type.to_owned()));
+            }
             provider.insert(stored.clone());
             initial.push((*stored).clone());
             Ok(())
@@ -1901,22 +2040,37 @@ fn build_initial_events(
     let mut join_content = json!({ "membership": "join" });
     set_member_displayname(&mut join_content, display_name);
     add("m.room.member", sender.as_str(), join_content)?;
-    add("m.room.power_levels", "", default_power_levels())?;
-    add(
-        "m.room.join_rules",
-        "",
-        json!({ "join_rule": join_rule_for(body) }),
-    )?;
-    add(
-        "m.room.history_visibility",
-        "",
-        json!({ "history_visibility": "shared" }),
-    )?;
-    if let Some(n) = body.pointer("/name").and_then(|v| v.as_str()) {
-        add("m.room.name", "", json!({ "name": n }))?;
+    for (event_type, default) in [
+        (StateEventType::RoomPowerLevels, default_power_levels()),
+        (
+            StateEventType::RoomJoinRules,
+            json!({ "join_rule": join_rule_for(body) }),
+        ),
+        (
+            StateEventType::RoomHistoryVisibility,
+            json!({ "history_visibility": "shared" }),
+        ),
+    ] {
+        match initial_state.take(&event_type) {
+            Some(content) => add(&event_type.to_string(), "", content)
+                .map_err(CreateRoomError::client_supplied)?,
+            None => add(&event_type.to_string(), "", default)?,
+        }
     }
-    if let Some(t) = body.pointer("/topic").and_then(|v| v.as_str()) {
-        add("m.room.topic", "", json!({ "topic": t }))?;
+    for (event_type, key) in [
+        (StateEventType::RoomName, "name"),
+        (StateEventType::RoomTopic, "topic"),
+    ] {
+        let from_key = body
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|v| json!({ key: v }));
+        match (from_key, initial_state.take(&event_type)) {
+            (Some(content), _) => add(&event_type.to_string(), "", content)?,
+            (None, Some(content)) => add(&event_type.to_string(), "", content)
+                .map_err(CreateRoomError::client_supplied)?,
+            (None, None) => {}
+        }
     }
 
     // Honour the request's `invite` list, but only for *local* invitees: emit one
@@ -2074,14 +2228,23 @@ async fn members<S: Store>(
 async fn put_event<S: Store>(
     state: State<AppState<S>>,
     AuthUser(sender): AuthUser,
-    axum::extract::Path((room_id, event_type, _msg_id)): axum::extract::Path<(
+    axum::extract::Path((room_id, event_type, txn_id)): axum::extract::Path<(
         String,
         String,
         String,
     )>,
     body: Json<Value>,
 ) -> axum::response::Response {
-    send_via_actor(&state.0, sender, room_id, event_type, None, body.0).await
+    send_via_actor(
+        &state.0,
+        sender,
+        room_id,
+        event_type,
+        None,
+        body.0,
+        Some(txn_id),
+    )
+    .await
 }
 
 /// # `PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`
@@ -2104,6 +2267,7 @@ async fn put_state<S: Store>(
         event_type,
         Some(state_key),
         body.0,
+        None,
     )
     .await
 }
@@ -2125,6 +2289,7 @@ async fn put_state_empty_key<S: Store>(
         event_type,
         Some(String::new()),
         body.0,
+        None,
     )
     .await
 }
@@ -2252,6 +2417,7 @@ async fn send_via_actor<S: Store>(
     event_type: String,
     state_key: Option<String>,
     content: Value,
+    transaction_id: Option<String>,
 ) -> axum::response::Response {
     let registry = lock_app(state).room_registry.clone();
     let parsed_room_id: OwnedRoomId = match room_id.parse() {
@@ -2262,7 +2428,14 @@ async fn send_via_actor<S: Store>(
     };
 
     match registry
-        .send_event(&parsed_room_id, sender, event_type, state_key, content)
+        .send(
+            &parsed_room_id,
+            sender,
+            event_type,
+            state_key,
+            content,
+            transaction_id,
+        )
         .await
     {
         Ok(event) => (StatusCode::OK, Json(json!({ "event_id": event.event_id }))).into_response(),
@@ -2295,6 +2468,27 @@ fn room_actor_response(e: RoomActorError) -> axum::response::Response {
 /// Push stub: accepts and ignores the pusher.
 async fn pushers_set() -> (StatusCode, Json<Value>) {
     (StatusCode::OK, Json(json!({})))
+}
+
+#[derive(Serialize)]
+struct RoomVisibilityResponse {
+    visibility: ruma::api::client::room::Visibility,
+}
+
+/// # `GET /_matrix/client/v3/directory/list/room/{roomId}`
+///
+/// Room directory stub: no room is ever published.
+async fn get_room_visibility() -> Json<RoomVisibilityResponse> {
+    Json(RoomVisibilityResponse {
+        visibility: ruma::api::client::room::Visibility::Private,
+    })
+}
+
+/// # `PUT /_matrix/client/v3/directory/list/room/{roomId}`
+///
+/// Room directory stub: accepts and ignores the visibility.
+async fn put_room_visibility() -> Json<Value> {
+    Json(json!({}))
 }
 
 /// # `GET /_matrix/client/v3/capabilities`
@@ -3196,6 +3390,171 @@ mod tests {
                 .iter()
                 .any(|e| e.state_key.as_deref() == Some("@carol:remote.example")),
             "the remote invitee must not appear in the initial batch"
+        );
+    }
+
+    /// Concurrent identical createRoom requests each get their own room.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_identical_create_rooms_name_distinct_rooms() {
+        let (state, _tmp) = test_state().await;
+        let sender: OwnedUserId = "@alice:127.0.0.1".parse().expect("user id");
+        let body = json!({ "preset": "private_chat" });
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (state, sender, body) = (state.clone(), sender.clone(), body.clone());
+            requests.spawn(async move { super::run_create_room(&state, sender, &body).await });
+        }
+        let mut room_ids = std::collections::HashSet::new();
+        for response in requests.join_all().await {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            room_ids.insert(body["room_id"].as_str().expect("room_id").to_owned());
+        }
+        assert_eq!(room_ids.len(), 8);
+    }
+
+    fn initial_events_for(body: &Value) -> Result<Vec<Event>, super::CreateRoomError> {
+        let sender: OwnedUserId = "@alice:127.0.0.1".parse().expect("user id");
+        build_initial_events(
+            &sender,
+            body,
+            "127.0.0.1",
+            "Alice",
+            &EventPolicy::trusted_network(),
+        )
+        .map(|(_, initial)| initial)
+    }
+
+    /// The content of the single initial event of `event_type`.
+    fn initial_content(initial: &[Event], event_type: &str) -> Value {
+        let mut of_type = initial.iter().filter(|e| e.event_type == event_type);
+        let event = of_type.next().expect("event of type present");
+        assert!(of_type.next().is_none(), "one {event_type} event");
+        serde_json::from_str(event.content.get()).expect("content json")
+    }
+
+    /// Element X's private-room request: `initial_state` overrides the
+    /// preset's history visibility and join rule, and the types neutrino does
+    /// not implement are ignored.
+    #[test]
+    fn build_initial_events_honours_initial_state_for_implemented_types() {
+        let initial = initial_events_for(&json!({
+            "preset": "private_chat",
+            "initial_state": [
+                { "type": "m.room.encryption", "state_key": "", "content": { "algorithm": "m.megolm.v1.aes-sha2" } },
+                { "type": "m.room.join_rules", "state_key": "", "content": { "join_rule": "public" } },
+                { "type": "m.room.history_visibility", "state_key": "", "content": { "history_visibility": "invited" } },
+            ],
+        }))
+        .expect("build initial events");
+
+        assert_eq!(
+            initial_content(&initial, "m.room.history_visibility"),
+            json!({ "history_visibility": "invited" })
+        );
+        assert_eq!(
+            initial_content(&initial, "m.room.join_rules"),
+            json!({ "join_rule": "public" })
+        );
+        assert!(!initial.iter().any(|e| e.event_type == "m.room.encryption"));
+    }
+
+    #[test]
+    fn build_initial_events_name_key_overrides_initial_state() {
+        let initial = initial_events_for(&json!({
+            "name": "from key",
+            "initial_state": [
+                { "type": "m.room.name", "state_key": "", "content": { "name": "from state" } },
+                { "type": "m.room.topic", "state_key": "", "content": { "topic": "from state" } },
+            ],
+        }))
+        .expect("build initial events");
+
+        assert_eq!(
+            initial_content(&initial, "m.room.name"),
+            json!({ "name": "from key" })
+        );
+        assert_eq!(
+            initial_content(&initial, "m.room.topic"),
+            json!({ "topic": "from state" })
+        );
+    }
+
+    #[test]
+    fn build_initial_events_rejects_malformed_initial_state() {
+        let err = initial_events_for(&json!({
+            "initial_state": [
+                { "type": "m.room.history_visibility", "state_key": "", "content": { "history_visibility": 7 } },
+            ],
+        }))
+        .expect_err("malformed content");
+
+        assert_eq!(err.status(), (StatusCode::BAD_REQUEST, "M_BAD_JSON"));
+    }
+
+    /// v12 forbids naming a creator in power levels' `users`, so the auth
+    /// rules reject this content and the room is not created.
+    #[test]
+    fn build_initial_events_refuses_rejected_initial_state() {
+        let err = initial_events_for(&json!({
+            "initial_state": [
+                { "type": "m.room.power_levels", "state_key": "", "content": { "users": { "@alice:127.0.0.1": 100 } } },
+            ],
+        }))
+        .expect_err("creator named in users");
+
+        assert!(matches!(err, super::CreateRoomError::Rejected(_)), "{err}");
+        assert_eq!(
+            err.status(),
+            (StatusCode::BAD_REQUEST, "M_INVALID_ROOM_STATE")
+        );
+    }
+
+    #[test]
+    fn build_initial_events_refuses_a_restricted_join_rule() {
+        let err = initial_events_for(&json!({
+            "initial_state": [
+                { "type": "m.room.join_rules", "state_key": "", "content": { "join_rule": "restricted", "allow": [] } },
+            ],
+        }))
+        .expect_err("restricted join rule");
+
+        assert_eq!(
+            err.status(),
+            (StatusCode::BAD_REQUEST, "M_INVALID_ROOM_STATE")
+        );
+    }
+
+    /// Every honoured type has an empty state key, so an entry naming another
+    /// is malformed rather than applied to the empty one.
+    #[test]
+    fn build_initial_events_rejects_a_non_empty_state_key() {
+        let err = initial_events_for(&json!({
+            "initial_state": [
+                { "type": "m.room.power_levels", "state_key": "x", "content": {} },
+            ],
+        }))
+        .expect_err("non-empty state key");
+
+        assert_eq!(err.status(), (StatusCode::BAD_REQUEST, "M_BAD_JSON"));
+    }
+
+    #[test]
+    fn build_initial_events_takes_the_last_initial_state_entry_of_a_type() {
+        let initial = initial_events_for(&json!({
+            "initial_state": [
+                { "type": "m.room.topic", "state_key": "", "content": { "topic": "first" } },
+                { "type": "m.room.topic", "state_key": "", "content": { "topic": "second" } },
+            ],
+        }))
+        .expect("build initial events");
+
+        assert_eq!(
+            initial_content(&initial, "m.room.topic"),
+            json!({ "topic": "second" })
         );
     }
 }

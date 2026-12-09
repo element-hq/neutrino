@@ -7598,3 +7598,264 @@ fn state_dag_key_is_lb_coded() {
         [0xA1, 0x18, 0x8B, 0xF5]
     );
 }
+
+// --- history visibility --------------------------------------------------
+
+/// The `content.body` of each event in `events`, in order.
+fn bodies(events: &Value) -> Vec<String> {
+    events
+        .as_array()
+        .expect("event array")
+        .iter()
+        .filter_map(|e| e.pointer("/content/body").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A public room in which zara (on [`TEST_PEER`]) joins after alice says
+/// `before` and before she says `after`.
+struct HistoryRoom {
+    app: axum::Router,
+    room_id: OwnedRoomId,
+    zara_join: OwnedEventId,
+    before: OwnedEventId,
+    after: OwnedEventId,
+    _tempfile: TempDir,
+}
+
+async fn seed_room_with_history(visibility: &str) -> HistoryRoom {
+    let (router, store, room_id, zara_join, tempfile) = seed_room(&[
+        (
+            ALICE,
+            "m.room.member",
+            ALICE,
+            json!({ "membership": "join" }),
+        ),
+        (
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": "public" }),
+        ),
+        (
+            ALICE,
+            "m.room.history_visibility",
+            "",
+            json!({ "history_visibility": visibility }),
+        ),
+        (ZARA, "m.room.member", ZARA, json!({ "membership": "join" })),
+    ])
+    .await;
+    let visibility_id = store
+        .current_state_event(&room_id, "m.room.history_visibility", "")
+        .await
+        .expect("read")
+        .expect("history_visibility")
+        .event_id;
+    let before = message_on(
+        &alice(),
+        &room_id,
+        &visibility_id,
+        "before",
+        1_700_000_001_000,
+    );
+    let after = EventBuilder::new(
+        alice(),
+        "m.room.message".to_owned(),
+        neutrino_event::base_version().clone(),
+    )
+    .room_id(room_id.clone())
+    .content(json!({ "msgtype": "m.text", "body": "after" }))
+    .prev_events(vec![zara_join.clone(), before.event_id.clone()])
+    .prev_state_events(vec![zara_join.clone()])
+    .origin_server_ts(1_700_000_002_000)
+    .build()
+    .expect("build after");
+    store
+        .persist_event(&before, &[])
+        .await
+        .expect("persist before");
+    store
+        .persist_event(&after, &[])
+        .await
+        .expect("persist after");
+    HistoryRoom {
+        app: router,
+        room_id,
+        zara_join,
+        before: before.event_id,
+        after: after.event_id,
+        _tempfile: tempfile,
+    }
+}
+
+/// The `m.room.message` events of `events`.
+fn messages(events: &Value) -> Vec<&Value> {
+    events
+        .as_array()
+        .expect("event array")
+        .iter()
+        .filter(|e| e["type"] == "m.room.message")
+        .collect()
+}
+
+#[tokio::test]
+async fn backfill_omits_history_hidden_from_the_requester() {
+    for (visibility, want) in [
+        ("joined", vec!["after"]),
+        ("shared", vec!["after", "before"]),
+    ] {
+        let room = seed_room_with_history(visibility).await;
+
+        let (status, body) = get(
+            &room.app,
+            &backfill_path(room.room_id.as_str(), &[room.after.as_str()], Some(50)),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(bodies(&body["pdus"]), want, "{visibility}");
+        assert_eq!(
+            messages(&body["pdus"]).len(),
+            want.len(),
+            "{visibility}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_missing_events_timeline_omits_hidden_history_but_state_walk_does_not() {
+    let room = seed_room_with_history("joined").await;
+
+    let (status, body) = post_json(
+        &room.app,
+        &fed_path(room.room_id.as_str()),
+        &json!({ "earliest_events": [], "latest_events": [room.after], "limit": 50 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(bodies(&body["events"]).is_empty(), "{body}");
+    // Events before the history_visibility event fall under the `shared`
+    // default; the event setting `joined`, before zara's join, does not.
+    let types: Vec<&str> = body["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "m.room.create",
+            "m.room.member",
+            "m.room.join_rules",
+            "m.room.member"
+        ],
+        "{body}"
+    );
+
+    let (status, body) = post_json(
+        &room.app,
+        &fed_path(room.room_id.as_str()),
+        &json!({
+            "earliest_events": [],
+            "latest_events": [room.zara_join],
+            "limit": 50,
+            crate::federation::get_missing_events::STATE_DAG_KEY: true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|e| e["type"] == "m.room.history_visibility"),
+        "the state DAG is served whole: {body}"
+    );
+}
+
+/// The caller names the `latest_events` it is served, so a hidden event it
+/// names is omitted like any other, in either walk.
+#[tokio::test]
+async fn get_missing_events_omits_hidden_latest_events() {
+    for state_dag in [false, true] {
+        let room = seed_room_with_history("joined").await;
+
+        let (status, body) = post_json(
+            &room.app,
+            &fed_path(room.room_id.as_str()),
+            &json!({
+                "earliest_events": [],
+                "latest_events": [room.before],
+                "include_latest_events": true,
+                "limit": 50,
+                crate::federation::get_missing_events::STATE_DAG_KEY: state_dag,
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(messages(&body["events"]).is_empty(), "{state_dag}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn send_join_timeline_omits_history_hidden_from_the_joiner() {
+    for (visibility, want) in [("joined", Vec::<&str>::new()), ("shared", vec!["before"])] {
+        let (router, store, room_id, head, _tempfile) = seed_room(&[
+            (
+                ALICE,
+                "m.room.member",
+                ALICE,
+                json!({ "membership": "join" }),
+            ),
+            (
+                ALICE,
+                "m.room.join_rules",
+                "",
+                json!({ "join_rule": "public" }),
+            ),
+            (
+                ALICE,
+                "m.room.history_visibility",
+                "",
+                json!({ "history_visibility": visibility }),
+            ),
+        ])
+        .await;
+        let before = message_on(&alice(), &room_id, &head, "before", 1_700_000_001_000);
+        store
+            .persist_event(&before, &[])
+            .await
+            .expect("persist before");
+        let join = EventBuilder::new(
+            ZARA.parse().expect("user"),
+            "m.room.member".to_owned(),
+            neutrino_event::base_version().clone(),
+        )
+        .room_id(room_id.clone())
+        .state_key(ZARA.to_owned())
+        .content(json!({ "membership": "join" }))
+        .prev_events(vec![before.event_id.clone()])
+        .prev_state_events(vec![head.clone()])
+        .build()
+        .expect("build zara join");
+
+        let (status, body) = put_event(
+            &router,
+            &send_join_path(&room_id, &join.event_id),
+            join.raw.get(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(bodies(&body["timeline"]), want, "{visibility}");
+        assert_eq!(
+            messages(&body["timeline"]).len(),
+            want.len(),
+            "{visibility}: {body}"
+        );
+    }
+}
