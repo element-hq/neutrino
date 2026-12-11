@@ -808,9 +808,9 @@ pub trait FederationInbox: Send + Sync {
     ) -> Result<bool, StorageError>;
 }
 
-/// The latest out-of-band `m.room.member` event a peer handed us for a local
-/// user in a room this server is not in — an invite, or the leave / ban that
-/// ended it — with the room version it was named under (there is no `rooms`
+/// The latest out-of-band `m.room.member` event for a local user in a room
+/// this server is not in — an invite or an accepted knock, or the leave / ban
+/// that ended it — with the room version it was named under (there is no `rooms`
 /// row to recover it from).
 #[derive(Debug, Clone)]
 pub struct OobMembership {
@@ -869,7 +869,7 @@ pub trait OobMembershipStore: Send + Sync {
     ///       watch (an out-of-band event is not a room event), but wakes its
     ///       subscribers once the row is written: readers of out-of-band
     ///       memberships wait on that watch. `InvalidInput` if `membership` is
-    ///       not one of the three. Writes nothing, returning the reason, if a
+    ///       not one of the four. Writes nothing, returning the reason, if a
     ///       user on `user_id`'s server is joined to `room_id`, or if `replaces`
     ///       is `Some` and the held row is not that event.
     async fn put_oob_membership(

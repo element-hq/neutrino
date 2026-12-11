@@ -1,6 +1,6 @@
 //! `OobMembershipStore` impl on [`crate::SqliteStore`].
 //!
-//! Out-of-band memberships — the invite / leave / ban events for a local user
+//! Out-of-band memberships — the invite / knock / leave / ban events for a local user
 //! in a room this server is not in. See the `oob_memberships` table comment in
 //! `schema.sql` and the [`neutrino_store::OobMembershipStore`] trait docs for
 //! the contract. Keyed by `(room_id, state_key)` where the `state_key` is the
@@ -45,10 +45,15 @@ impl OobMembershipStore for SqliteStore {
             .content_str("membership")
             .as_deref()
             .and_then(Membership::from_wire)
-            .filter(|m| matches!(m, Membership::Invite | Membership::Leave | Membership::Ban))
+            .filter(|m| {
+                matches!(
+                    m,
+                    Membership::Invite | Membership::Knock | Membership::Leave | Membership::Ban
+                )
+            })
             .ok_or_else(|| {
                 StorageError::InvalidInput(
-                    "out-of-band membership must be invite, leave or ban".to_owned(),
+                    "out-of-band membership must be invite, knock, leave or ban".to_owned(),
                 )
             })?;
         let room_id = room_id.as_str().to_owned();

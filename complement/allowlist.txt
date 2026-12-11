@@ -156,3 +156,14 @@ TestTxnInEvent$
 TestTxnScopeOnLocalEcho$
 TestTxnIdempotencyScopedToDevice$
 TestTxnIdempotency$
+
+# Knocking (2026-12-09): local and federated knocks, re-knocks, rescinding,
+# rejection, acceptance and bans, plus `knock_state` on /sync, confirmed by a
+# Complement run. The `knock_state` subtest names contain `/sync`, which `-run`
+# splits on, so the entry stops at the unanchored `knock_state` segment and
+# matches both the local and remote subtests.
+# Not viable: TestKnockRoomsInPublicRoomsDirectory needs the public room
+# directory; TestCannotSendNonKnockViaSendKnock builds events with
+# gomatrixserverlib, which cannot build MSC4242 events.
+TestKnocking$
+TestMSC4311StrippedStateClientAPI/parallel/knock_state

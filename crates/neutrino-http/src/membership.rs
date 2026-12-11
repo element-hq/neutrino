@@ -262,13 +262,14 @@ pub(crate) async fn leave<S: Store>(
             );
         }
     };
-    // An out-of-band invite (held as a stub, for a room whose DAG cannot carry
-    // it) is declined via the federated leave handshake, the completed leave
-    // replacing the stub.
+    // An out-of-band invite or knock (held as a stub, for a room whose DAG
+    // cannot carry it) is left via the federated leave handshake, the
+    // completed leave replacing the stub.
     if resolved.as_ref().is_some_and(|r| r.out_of_band) {
         match store.get_oob_membership(&room, &sender).await {
-            Ok(Some(oob)) if oob.membership == Membership::Invite => {
-                return crate::federation::leave::reject_invite(&state.0, sender, &room, oob).await;
+            Ok(Some(oob)) if matches!(oob.membership, Membership::Invite | Membership::Knock) => {
+                return crate::federation::leave::leave_out_of_band(&state.0, sender, &room, oob)
+                    .await;
             }
             // Already left (or banned) out of band: nothing to leave.
             Ok(Some(_)) => return (StatusCode::OK, Json(json!({}))).into_response(),
@@ -342,6 +343,76 @@ pub(crate) async fn join_by_id_or_alias<S: Store>(
         return resp;
     }
     join(state, auth, Path(room_id_or_alias), body).await
+}
+
+/// # `POST /_matrix/client/v3/knock/{roomIdOrAlias}`
+///
+/// The caller knocks on the room. An alias is unresolvable, as for
+/// [`join_by_id_or_alias`]. A room whose copy here is not live goes through
+/// the federated handshake (`federation::knock::federated_knock`) via the
+/// `via` / `server_name` hints; otherwise the knock is a local member event,
+/// authorised by rule 5.7. Knocking again while knocked is an idempotent `200`
+/// that keeps the original knock, as Synapse does.
+pub(crate) async fn knock<S: Store>(
+    state: State<AppState<S>>,
+    AuthUser(sender): AuthUser,
+    Path(room_id_or_alias): Path<String>,
+    RawQuery(query): RawQuery,
+    OptionalBody(body): OptionalBody,
+) -> axum::response::Response {
+    if RoomAliasId::parse(&room_id_or_alias).is_ok() {
+        return error_response(StatusCode::NOT_FOUND, "M_NOT_FOUND", "No such room alias");
+    }
+    let room = match parse_room(&room_id_or_alias) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let store = lock_app(&state.0).store.clone();
+    match store.resolved_member_event(&room, &sender).await {
+        Ok(Some(r)) if r.membership == Membership::Knock => {
+            return (StatusCode::OK, Json(json!({ "room_id": room }))).into_response();
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                &e.to_string(),
+            );
+        }
+    }
+    let reason = body_reason(body.as_ref());
+    let hints = crate::federation::join::parse_server_names(query.as_deref());
+    match crate::federation::join::resident_candidates(&state.0, &room, &hints).await {
+        Ok(Some(candidates)) if !candidates.is_empty() => {
+            return crate::federation::knock::federated_knock(
+                &state.0,
+                sender,
+                &room,
+                &candidates,
+                reason.as_deref(),
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(resp) => return resp,
+    }
+    if let Err(resp) = require_room(&state.0, &room).await {
+        return resp;
+    }
+    match change_membership(
+        &state.0,
+        sender.clone(),
+        &room,
+        &sender,
+        "knock",
+        reason.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "room_id": room }))).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 /// Shared body for the target-from-body endpoints (`invite`/`kick`/`ban`):

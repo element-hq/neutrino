@@ -690,7 +690,12 @@ async fn build_room<S: Store>(
 ) -> Result<BuiltRoom, SyncError> {
     match member {
         Some(r) if r.membership == Membership::Invite => {
-            return build_invite_room(r.event, cfg, sent_snapshot);
+            return build_invite_room(r.event, "invite_room_state", cfg, sent_snapshot);
+        }
+        // A knock this server is not in the room for: its stripped state is
+        // the `knock_room_state` the resident returned from `send_knock`.
+        Some(r) if r.out_of_band && r.membership == Membership::Knock => {
+            return build_invite_room(r.event, "knock_room_state", cfg, sent_snapshot);
         }
         Some(r) if r.out_of_band && matches!(r.membership, Membership::Leave | Membership::Ban) => {
             return build_oob_left_room(r.event, cfg, sent_snapshot);
@@ -899,8 +904,12 @@ async fn member_event<S: StorageBackend>(
 ///
 /// Once the invite is accepted, the full state arrives via federation and
 /// the room enters the normal joined-room path.
+///
+/// An out-of-band knock takes the same shape, its stripped state read from
+/// `unsigned.{stripped_key}` (`knock_room_state`).
 fn build_invite_room(
     invite_event: Event,
+    stripped_key: &str,
     cfg: &CombinedCfg,
     sent: Option<&RoomSent>,
 ) -> Result<BuiltRoom, SyncError> {
@@ -923,7 +932,7 @@ fn build_invite_room(
     let mut stripped: Vec<Raw<AnyStrippedStateEvent>> = Vec::new();
     {
         let ev = &invite_event;
-        stripped.extend(extract_invite_room_state(ev)?);
+        stripped.extend(extract_stripped_state(ev, stripped_key)?);
         // Include the invite membership itself so the client can render the
         // "you've been invited by …" preview without parsing the array.
         // Conversion fails iff the stored member event has no state_key — a
@@ -934,7 +943,7 @@ fn build_invite_room(
         // stripped array and falls back to heroes (unimplemented)
         // → renders the raw room id. Member counts are intentionally left
         // `None` for invites (Synapse-parity, no pre-accept room-size leak).
-        let (name, avatar) = lift_invite_metadata(ev);
+        let (name, avatar) = lift_invite_metadata(ev, stripped_key);
         if let Some(n) = name {
             room.name = Some(n);
         }
@@ -963,12 +972,15 @@ fn build_invite_room(
 /// "couldn't read invite" error for what's basically a presentation
 /// fallback. Member counts deliberately not populated — Synapse doesn't
 /// expose them on invites either (no leakage of room size pre-accept).
-fn lift_invite_metadata(invite_event: &Event) -> (Option<String>, Option<String>) {
+fn lift_invite_metadata(
+    invite_event: &Event,
+    stripped_key: &str,
+) -> (Option<String>, Option<String>) {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(invite_event.raw.get()) else {
         return (None, None);
     };
     let Some(arr) = parsed
-        .pointer("/unsigned/invite_room_state")
+        .pointer(&format!("/unsigned/{stripped_key}"))
         .and_then(|v| v.as_array())
     else {
         return (None, None);
@@ -998,22 +1010,23 @@ fn lift_invite_metadata(invite_event: &Event) -> (Option<String>, Option<String>
     (name, avatar)
 }
 
-/// Pull stripped state out of `unsigned.invite_room_state` on an
-/// `m.room.member` invite event. The inviting server is required by the spec
-/// to populate this array with stripped events (`type`, `state_key`,
-/// `sender`, `content` only), so we pass them through as
-/// `Raw<AnyStrippedStateEvent>` without re-stripping.
+/// Pull stripped state out of `unsigned.{stripped_key}` on an `m.room.member`
+/// invite or knock event. The resident is required by the spec to populate
+/// this array with stripped events (`type`, `state_key`, `sender`, `content`
+/// only), so we pass them through as `Raw<AnyStrippedStateEvent>` without
+/// re-stripping.
 ///
-/// Returns an empty vec when `unsigned.invite_room_state` is missing or
+/// Returns an empty vec when `unsigned.{stripped_key}` is missing or
 /// not an array — better to surface a name-less invite than to fail the
 /// whole sync over a single malformed event.
-fn extract_invite_room_state(
+fn extract_stripped_state(
     invite_event: &Event,
+    stripped_key: &str,
 ) -> Result<Vec<Raw<AnyStrippedStateEvent>>, SyncError> {
     let parsed: serde_json::Value = serde_json::from_str(invite_event.raw.get())
         .map_err(|e| SyncError::Storage(neutrino_store::StorageError::Internal(e.to_string())))?;
     let Some(arr) = parsed
-        .pointer("/unsigned/invite_room_state")
+        .pointer(&format!("/unsigned/{stripped_key}"))
         .and_then(|v| v.as_array())
     else {
         return Ok(Vec::new());

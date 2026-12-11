@@ -145,13 +145,7 @@ const LEGACY_TIMELINE_LIMIT: u32 = 50;
 ///   `org.matrix.msc4222.state_after`, plus empty `ephemeral` and
 ///   `account_data`.
 /// - `Membership::Knock` → emitted under `rooms.knock` with
-///   `knock_state.events` carrying **stripped** (`type` / `state_key` /
-///   `sender` / `content`) projections of v5's `required_state`. The
-///   upstream sliding-sync handler does **not** populate `invite_state`
-///   for knock rooms (its `is_invited` check matches only `invite`), so
-///   `required_state` is the right source field — but v3's `knock_state`
-///   is defined as stripped state, not full state events, so we reshape
-///   each entry via [`strip_state_event`] before emission.
+///   `knock_state.events` carrying stripped state: see [`knock_room_shape`].
 /// - `Membership::Leave` / `Membership::Ban` → `rooms.leave` with the
 ///   same per-room shape as a joined room (state delta + final timeline
 ///   for the kick / leave event).
@@ -271,26 +265,22 @@ fn invite_room_shape(room: &msc4186::response::Room) -> Value {
     })
 }
 
-/// Shape for a knocked room. The upstream sliding-sync handler does not
-/// populate `invite_state` for knock rooms (its `is_invited` check matches
-/// only `invite`), so we lift `required_state` instead — the user's own
-/// knock member event (and any other state we requested via the wildcard)
-/// lives there. Each entry is reshaped through [`strip_state_event`] so the
-/// emitted `knock_state.events` carries only the four canonical stripped
-/// fields, matching the v3 spec.
+/// Shape for a knocked room. A knock on a room this server is not in carries
+/// the resident's `knock_room_state`, already stripped, in `invite_state`.
+/// A knock on a room held here has no `invite_state`, so we lift
+/// `required_state` instead — the user's own knock member event (and any
+/// other state we requested via the wildcard) lives there. Each entry is
+/// reshaped through [`strip_state_event`] so the emitted `knock_state.events`
+/// carries only the four canonical stripped fields, matching the v3 spec.
 fn knock_room_shape(room: &msc4186::response::Room) -> Value {
-    // `strip_state_event` is infallible and `Raw<T>` already implements
-    // `Serialize`, so the typed vec goes straight to `json!`.
-    //
-    // Knocked rooms get their state from the remote homeserver's
-    // `/send_knock` response — once real federation lands, malformed
-    // upstream entries become possible and this path will need a
-    // defensive drop-and-warn instead of trusting the input.
-    let events: Vec<Raw<AnyStrippedStateEvent>> = room
-        .required_state
-        .iter()
-        .map(event_view::strip_state_event)
-        .collect();
+    let events: Vec<Raw<AnyStrippedStateEvent>> = match &room.invite_state {
+        Some(stripped) => stripped.clone(),
+        None => room
+            .required_state
+            .iter()
+            .map(event_view::strip_state_event)
+            .collect(),
+    };
     json!({
         "knock_state": {
             "events": events,

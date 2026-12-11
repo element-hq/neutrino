@@ -730,6 +730,10 @@ fn client_routes<S: Store>() -> Router<AppState<S>> {
             post(membership::leave),
         )
         .route(
+            "/_matrix/client/v3/knock/{room_id_or_alias}",
+            post(membership::knock),
+        )
+        .route(
             "/_matrix/client/v3/rooms/{room_id}/invite",
             post(membership::invite),
         )
@@ -794,6 +798,14 @@ fn federation_routes<S: Store>() -> Router<AppState<S>> {
         .route(
             "/_matrix/federation/v1/make_leave/{room_id}/{user_id}",
             get(federation::make_leave::handle),
+        )
+        .route(
+            "/_matrix/federation/v1/make_knock/{room_id}/{user_id}",
+            get(federation::make_knock::handle),
+        )
+        .route(
+            "/_matrix/federation/v1/send_knock/{room_id}/{event_id}",
+            put(federation::send_knock::handle),
         )
         .route(
             "/_matrix/federation/v2/send_leave/{room_id}/{event_id}",

@@ -78,7 +78,7 @@ Each states the rule, who keeps it, who relies on it, and what breaks without it
   - The UDP and HTTP wires, and direct mode, bind nothing.
   - Event signatures, checked in signed mode, are the only cryptographic identity.
   - ⚠ lb reads the first `origin=` parameter (`headers::xmatrix_origin`), http the last (`auth::parse_origin`).
-- **In trusted mode authorship rests on an honest mesh.** No crate checks that an event's sender belongs to the delivering origin, except on send_join, send_leave and the out-of-band paths.
+- **In trusted mode authorship rests on an honest mesh.** No crate checks that an event's sender belongs to the delivering origin, except on send_join, send_leave, send_knock and the out-of-band paths.
 - **The C-S API is off the network only in lb mode.**
   - lb ingress serves only http's federation router.
   - `neutrino-main` refuses a concrete non-loopback `bind_addr`.

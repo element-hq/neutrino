@@ -15,6 +15,7 @@ use axum::{
 };
 use neutrino_room::visibility::{Side, Viewer};
 use neutrino_store::StorageError;
+use ruma::events::room::member::RoomMemberEventContent;
 use serde_json::json;
 use thiserror::Error;
 
@@ -28,11 +29,14 @@ pub(crate) mod get_missing_events;
 pub(crate) mod invite;
 pub(crate) mod join;
 pub mod keys;
+pub(crate) mod knock;
 pub(crate) mod leave;
 pub(crate) mod make_join;
+pub(crate) mod make_knock;
 pub(crate) mod make_leave;
 pub(crate) mod send;
 pub(crate) mod send_join;
+pub(crate) mod send_knock;
 pub(crate) mod send_leave;
 
 #[cfg(test)]
@@ -249,7 +253,27 @@ pub(crate) fn complete_membership_template(
     membership: &str,
     display_name: &str,
 ) -> Option<neutrino_event::Event> {
+    // `user` is always our own local user here (we are completing our own
+    // join/leave), so it carries the server-wide display name.
+    let mut content = RoomMemberEventContent::new(membership.into());
+    content.displayname = Some(display_name.to_owned());
+    complete_template_with_content(policy, version, template, room_id, user, content)
+}
+
+/// [`complete_membership_template`] with the member event's `content` supplied
+/// by the caller, for a membership that carries more than the display name
+/// (a knock's `reason`). The same complete-don't-echo rule applies: `content`
+/// must be built by us, never taken from the template.
+pub(crate) fn complete_template_with_content(
+    policy: &neutrino_event::EventPolicy,
+    version: &std::sync::Arc<neutrino_event::RoomVersion>,
+    template: &serde_json::value::RawValue,
+    room_id: &ruma::RoomId,
+    user: &ruma::UserId,
+    content: RoomMemberEventContent,
+) -> Option<neutrino_event::Event> {
     use neutrino_event::event_builder::EventBuilder;
+    let membership = content.membership.clone();
     // A make_* template is a protoevent, not a PDU: the resident authors it
     // with OUR user as `sender`, so it can carry no valid signature, and it
     // need not carry `origin_server_ts` / `hashes` / `depth` at all
@@ -262,14 +286,10 @@ pub(crate) fn complete_membership_template(
         match neutrino_event::validate::parse_template_dag_pointers(template) {
             Ok(pointers) => pointers,
             Err(e) => {
-                tracing::warn!(target: "neutrino_http", %room_id, %user, membership, error = %e, "could not parse the membership template from the resident server");
+                tracing::warn!(target: "neutrino_http", %room_id, %user, %membership, error = %e, "could not parse the membership template from the resident server");
                 return None;
             }
         };
-    // `user` is always our own local user here (we are completing our own
-    // join/leave), so it carries the server-wide display name.
-    let mut content = json!({ "membership": membership });
-    crate::set_member_displayname(&mut content, display_name);
     match EventBuilder::new(user.to_owned(), "m.room.member".to_owned(), version.clone())
         .room_id(room_id.to_owned())
         .state_key(user.to_string())
@@ -281,7 +301,7 @@ pub(crate) fn complete_membership_template(
     {
         Ok(event) => Some(event),
         Err(e) => {
-            tracing::warn!(target: "neutrino_http", %room_id, %user, membership, error = %e, "could not build the membership event from the resident's template");
+            tracing::warn!(target: "neutrino_http", %room_id, %user, %membership, error = %e, "could not build the membership event from the resident's template");
             None
         }
     }
