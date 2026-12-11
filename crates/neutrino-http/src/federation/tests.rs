@@ -7598,3 +7598,861 @@ fn state_dag_key_is_lb_coded() {
         [0xA1, 0x18, 0x8B, 0xF5]
     );
 }
+
+// --- history visibility --------------------------------------------------
+
+/// The `content.body` of each event in `events`, in order.
+fn bodies(events: &Value) -> Vec<String> {
+    events
+        .as_array()
+        .expect("event array")
+        .iter()
+        .filter_map(|e| e.pointer("/content/body").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A public room in which zara (on [`TEST_PEER`]) joins after alice says
+/// `before` and before she says `after`.
+struct HistoryRoom {
+    app: axum::Router,
+    room_id: OwnedRoomId,
+    zara_join: OwnedEventId,
+    before: OwnedEventId,
+    after: OwnedEventId,
+    _tempfile: TempDir,
+}
+
+async fn seed_room_with_history(visibility: &str) -> HistoryRoom {
+    let (router, store, room_id, zara_join, tempfile) = seed_room(&[
+        (
+            ALICE,
+            "m.room.member",
+            ALICE,
+            json!({ "membership": "join" }),
+        ),
+        (
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": "public" }),
+        ),
+        (
+            ALICE,
+            "m.room.history_visibility",
+            "",
+            json!({ "history_visibility": visibility }),
+        ),
+        (ZARA, "m.room.member", ZARA, json!({ "membership": "join" })),
+    ])
+    .await;
+    let visibility_id = store
+        .current_state_event(&room_id, "m.room.history_visibility", "")
+        .await
+        .expect("read")
+        .expect("history_visibility")
+        .event_id;
+    let before = message_on(
+        &alice(),
+        &room_id,
+        &visibility_id,
+        "before",
+        1_700_000_001_000,
+    );
+    let after = EventBuilder::new(
+        alice(),
+        "m.room.message".to_owned(),
+        neutrino_event::base_version().clone(),
+    )
+    .room_id(room_id.clone())
+    .content(json!({ "msgtype": "m.text", "body": "after" }))
+    .prev_events(vec![zara_join.clone(), before.event_id.clone()])
+    .prev_state_events(vec![zara_join.clone()])
+    .origin_server_ts(1_700_000_002_000)
+    .build()
+    .expect("build after");
+    store
+        .persist_event(&before, &[])
+        .await
+        .expect("persist before");
+    store
+        .persist_event(&after, &[])
+        .await
+        .expect("persist after");
+    HistoryRoom {
+        app: router,
+        room_id,
+        zara_join,
+        before: before.event_id,
+        after: after.event_id,
+        _tempfile: tempfile,
+    }
+}
+
+/// The `m.room.message` events of `events`.
+fn messages(events: &Value) -> Vec<&Value> {
+    events
+        .as_array()
+        .expect("event array")
+        .iter()
+        .filter(|e| e["type"] == "m.room.message")
+        .collect()
+}
+
+#[tokio::test]
+async fn backfill_omits_history_hidden_from_the_requester() {
+    for (visibility, want) in [
+        ("joined", vec!["after"]),
+        ("shared", vec!["after", "before"]),
+    ] {
+        let room = seed_room_with_history(visibility).await;
+
+        let (status, body) = get(
+            &room.app,
+            &backfill_path(room.room_id.as_str(), &[room.after.as_str()], Some(50)),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(bodies(&body["pdus"]), want, "{visibility}");
+        assert_eq!(
+            messages(&body["pdus"]).len(),
+            want.len(),
+            "{visibility}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_missing_events_timeline_omits_hidden_history_but_state_walk_does_not() {
+    let room = seed_room_with_history("joined").await;
+
+    let (status, body) = post_json(
+        &room.app,
+        &fed_path(room.room_id.as_str()),
+        &json!({ "earliest_events": [], "latest_events": [room.after], "limit": 50 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(bodies(&body["events"]).is_empty(), "{body}");
+    // Events before the history_visibility event fall under the `shared`
+    // default; the event setting `joined`, before zara's join, does not.
+    let types: Vec<&str> = body["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "m.room.create",
+            "m.room.member",
+            "m.room.join_rules",
+            "m.room.member"
+        ],
+        "{body}"
+    );
+
+    let (status, body) = post_json(
+        &room.app,
+        &fed_path(room.room_id.as_str()),
+        &json!({
+            "earliest_events": [],
+            "latest_events": [room.zara_join],
+            "limit": 50,
+            crate::federation::get_missing_events::STATE_DAG_KEY: true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|e| e["type"] == "m.room.history_visibility"),
+        "the state DAG is served whole: {body}"
+    );
+}
+
+/// The caller names the `latest_events` it is served, so a hidden event it
+/// names is omitted like any other, in either walk.
+#[tokio::test]
+async fn get_missing_events_omits_hidden_latest_events() {
+    for state_dag in [false, true] {
+        let room = seed_room_with_history("joined").await;
+
+        let (status, body) = post_json(
+            &room.app,
+            &fed_path(room.room_id.as_str()),
+            &json!({
+                "earliest_events": [],
+                "latest_events": [room.before],
+                "include_latest_events": true,
+                "limit": 50,
+                crate::federation::get_missing_events::STATE_DAG_KEY: state_dag,
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(messages(&body["events"]).is_empty(), "{state_dag}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn send_join_timeline_omits_history_hidden_from_the_joiner() {
+    for (visibility, want) in [("joined", Vec::<&str>::new()), ("shared", vec!["before"])] {
+        let (router, store, room_id, head, _tempfile) = seed_room(&[
+            (
+                ALICE,
+                "m.room.member",
+                ALICE,
+                json!({ "membership": "join" }),
+            ),
+            (
+                ALICE,
+                "m.room.join_rules",
+                "",
+                json!({ "join_rule": "public" }),
+            ),
+            (
+                ALICE,
+                "m.room.history_visibility",
+                "",
+                json!({ "history_visibility": visibility }),
+            ),
+        ])
+        .await;
+        let before = message_on(&alice(), &room_id, &head, "before", 1_700_000_001_000);
+        store
+            .persist_event(&before, &[])
+            .await
+            .expect("persist before");
+        let join = EventBuilder::new(
+            ZARA.parse().expect("user"),
+            "m.room.member".to_owned(),
+            neutrino_event::base_version().clone(),
+        )
+        .room_id(room_id.clone())
+        .state_key(ZARA.to_owned())
+        .content(json!({ "membership": "join" }))
+        .prev_events(vec![before.event_id.clone()])
+        .prev_state_events(vec![head.clone()])
+        .build()
+        .expect("build zara join");
+
+        let (status, body) = put_event(
+            &router,
+            &send_join_path(&room_id, &join.event_id),
+            join.raw.get(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(bodies(&body["timeline"]), want, "{visibility}");
+        assert_eq!(
+            messages(&body["timeline"]).len(),
+            want.len(),
+            "{visibility}: {body}"
+        );
+    }
+}
+
+// --- knock ---------------------------------------------------------------
+
+fn make_knock_path(room_id: &RoomId, user: &str) -> String {
+    format!("/_matrix/federation/v1/make_knock/{room_id}/{user}?ver={ROOM_VERSION_ID}")
+}
+
+fn send_knock_path(room_id: &RoomId, event_id: &OwnedEventId) -> String {
+    format!("/_matrix/federation/v1/send_knock/{room_id}/{event_id}")
+}
+
+/// A room alice is joined to with the given join rule.
+async fn seed_room_with_join_rule(
+    join_rule: &str,
+) -> (
+    axum::Router,
+    Arc<SqliteStore>,
+    OwnedRoomId,
+    OwnedEventId,
+    TempDir,
+) {
+    seed_room(&[
+        (
+            ALICE,
+            "m.room.member",
+            ALICE,
+            json!({ "membership": "join" }),
+        ),
+        (
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": join_rule }),
+        ),
+    ])
+    .await
+}
+
+/// A completed remote `m.room.member`/`knock` referencing `head`.
+fn remote_knock(room_id: &RoomId, head: &OwnedEventId, user: &str) -> neutrino_event::Event {
+    let user: OwnedUserId = user.parse().expect("user");
+    EventBuilder::new(
+        user.clone(),
+        "m.room.member".to_owned(),
+        neutrino_event::base_version().clone(),
+    )
+    .room_id(room_id.to_owned())
+    .state_key(user.to_string())
+    .content(json!({ "membership": "knock", "reason": "let me in" }))
+    .prev_events(vec![head.clone()])
+    .prev_state_events(vec![head.clone()])
+    .build()
+    .expect("build remote knock")
+}
+
+#[tokio::test]
+async fn make_knock_returns_knock_template() {
+    let (router, _store, room_id, head, _tempfile) = seed_room_with_join_rule("knock").await;
+    let (status, body) = get(&router, &make_knock_path(&room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body["room_version"], ROOM_VERSION_ID);
+    let event = &body["event"];
+    assert_eq!(event["type"], "m.room.member");
+    assert_eq!(event["content"]["membership"], "knock");
+    assert_eq!(event["sender"], ZARA);
+    assert_eq!(event["state_key"], ZARA);
+    assert_eq!(event["prev_state_events"], json!([head.as_str()]));
+}
+
+#[tokio::test]
+async fn make_knock_on_room_without_knock_join_rule_returns_403() {
+    for join_rule in ["invite", "public"] {
+        let (router, _store, room_id, _head, _tempfile) = seed_room_with_join_rule(join_rule).await;
+        let (status, body) = get(&router, &make_knock_path(&room_id, ZARA)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{join_rule}: {body:?}");
+        assert_eq!(body["errcode"], "M_FORBIDDEN");
+    }
+}
+
+#[tokio::test]
+async fn make_knock_banned_user_returns_403() {
+    let (router, _store, room_id, _head, _tempfile) = seed_room(&[
+        (
+            ALICE,
+            "m.room.member",
+            ALICE,
+            json!({ "membership": "join" }),
+        ),
+        (
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": "knock" }),
+        ),
+        (ALICE, "m.room.member", ZARA, json!({ "membership": "ban" })),
+    ])
+    .await;
+    let (status, body) = get(&router, &make_knock_path(&room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+}
+
+#[tokio::test]
+async fn make_knock_incompatible_version_returns_400() {
+    let (router, _store, room_id, _head, _tempfile) = seed_room_with_join_rule("knock").await;
+    let path = format!("/_matrix/federation/v1/make_knock/{room_id}/{ZARA}?ver=7");
+    let (status, body) = get(&router, &path).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(body["errcode"], "M_INCOMPATIBLE_ROOM_VERSION");
+}
+
+#[tokio::test]
+async fn make_knock_for_another_servers_user_returns_403() {
+    let (router, _store, room_id, _head, _tempfile) = seed_room_with_join_rule("knock").await;
+    // `drive` authenticates as remote.example.org; yan is on other.example.
+    let (status, body) = get(&router, &make_knock_path(&room_id, YAN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+}
+
+/// Synapse `test_knocking.py::test_room_state_returned_when_knocking`: the
+/// knock is applied and `knock_room_state` is stripped room state.
+#[tokio::test]
+async fn send_knock_applies_knock_and_returns_stripped_state() {
+    let (router, store, room_id, head, _tempfile) = seed_room_with_join_rule("knock").await;
+    let knock = remote_knock(&room_id, &head, ZARA);
+    let (status, body) = put_event(
+        &router,
+        &send_knock_path(&room_id, &knock.event_id),
+        knock.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let member = store
+        .current_state_event(&room_id, "m.room.member", ZARA)
+        .await
+        .unwrap()
+        .expect("zara member row");
+    assert_eq!(member.event_id, knock.event_id);
+
+    let state = body["knock_room_state"]
+        .as_array()
+        .expect("knock_room_state array");
+    let types: Vec<&str> = state.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert!(types.contains(&"m.room.create"), "{types:?}");
+    assert!(types.contains(&"m.room.join_rules"), "{types:?}");
+    assert!(
+        !state.iter().any(|e| e["type"] == "m.room.member"),
+        "no member events, the knocker's own included: {state:?}"
+    );
+    for e in state {
+        assert!(e.get("origin_server_ts").is_none(), "not stripped: {e}");
+        assert!(e.get("event_id").is_none(), "not stripped: {e}");
+    }
+}
+
+#[tokio::test]
+async fn send_knock_non_knock_membership_returns_400() {
+    let (router, _store, room_id, head, _tempfile) = seed_room_with_join_rule("knock").await;
+    let join = remote_join(&room_id, &head, ZARA);
+    let (status, body) = put_event(
+        &router,
+        &send_knock_path(&room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+}
+
+#[tokio::test]
+async fn send_knock_on_room_without_knock_join_rule_returns_403() {
+    let (router, store, room_id, head, _tempfile) = seed_room_with_join_rule("invite").await;
+    let knock = remote_knock(&room_id, &head, ZARA);
+    let (status, body) = put_event(
+        &router,
+        &send_knock_path(&room_id, &knock.event_id),
+        knock.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert!(
+        store
+            .current_state_event(&room_id, "m.room.member", ZARA)
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused knock is not persisted"
+    );
+}
+
+/// Accepting a knock is an invite; the invited knocker may then join a room
+/// whose join rule is still `knock` (auth rule 5.3.4).
+#[tokio::test]
+async fn make_join_knock_room_invited_user_is_allowed() {
+    let (router, _store, room_id, _head, _tempfile) = seed_room(&[
+        (
+            ALICE,
+            "m.room.member",
+            ALICE,
+            json!({ "membership": "join" }),
+        ),
+        (
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": "knock" }),
+        ),
+        (
+            ALICE,
+            "m.room.member",
+            ZARA,
+            json!({ "membership": "invite" }),
+        ),
+    ])
+    .await;
+    let (status, body) = get(&router, &make_join_path(&room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+}
+
+#[tokio::test]
+async fn make_join_knock_room_uninvited_user_returns_403() {
+    let (router, _store, room_id, _head, _tempfile) = seed_room_with_join_rule("knock").await;
+    let (status, body) = get(&router, &make_join_path(&room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+}
+
+/// A resident B, listening on TCP, hosting a room bob created with join rule
+/// `knock` and a name. Returns B's server name, store and the room id.
+async fn serve_knockable_resident() -> (String, Arc<SqliteStore>, OwnedRoomId, TempDir) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let bob: OwnedUserId = format!("@bob:{name}").parse().unwrap();
+    let (store, tempfile) = fresh_store().await;
+    let version = neutrino_event::base_version();
+    let create = EventBuilder::new(bob.clone(), "m.room.create".to_owned(), version.clone())
+        .state_key(String::new())
+        .content(json!({ "room_version": ROOM_VERSION_ID }))
+        .build()
+        .expect("build create");
+    let room_id = create.room_id.clone();
+    let mut head = create.event_id.clone();
+    let mut events = Vec::new();
+    for (ty, state_key, content) in [
+        (
+            "m.room.member",
+            bob.as_str(),
+            json!({ "membership": "join" }),
+        ),
+        ("m.room.join_rules", "", json!({ "join_rule": "knock" })),
+        ("m.room.name", "", json!({ "name": "Knock Knock" })),
+    ] {
+        let ev = EventBuilder::new(bob.clone(), ty.to_owned(), version.clone())
+            .room_id(room_id.clone())
+            .state_key(state_key.to_owned())
+            .content(content)
+            .prev_events(vec![head.clone()])
+            .prev_state_events(vec![head.clone()])
+            .build()
+            .expect("build state");
+        head = ev.event_id.clone();
+        events.push(ev);
+    }
+    store
+        .create_room(&create, &events)
+        .await
+        .expect("create_room on B");
+    let router = router_with_store(config_for(&name, "bob"), store.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (name, store, room_id, tempfile)
+}
+
+/// The knocking server's side: `/knock` runs make_knock → send_knock against
+/// the `via` resident, the resident records the knock with its reason, and
+/// legacy sync shows the room under `rooms.knock` from `knock_room_state`.
+/// `/leave` then rescinds it through the room creator's server.
+#[tokio::test]
+async fn outbound_knock_federates_and_renders_knock_state_then_rescinds() {
+    let alice = alice();
+    let (b_name, b_store, room_id, _b_tempfile) = serve_knockable_resident().await;
+    let (a_store, _a_temp) = fresh_store().await;
+    let a_router = router_with_store(config(), a_store.clone());
+
+    let (status, body) = post_json(
+        &a_router,
+        &format!("/_matrix/client/v3/knock/{room_id}?via={b_name}"),
+        &json!({ "reason": "let me in" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body["room_id"], room_id.as_str());
+
+    let member = b_store
+        .current_state_event(&room_id, "m.room.member", alice.as_str())
+        .await
+        .unwrap()
+        .expect("alice member on B");
+    let content: Value = serde_json::from_str(member.content.get()).unwrap();
+    assert_eq!(content["membership"], "knock");
+    assert_eq!(content["reason"], "let me in");
+
+    let stub = a_store
+        .get_oob_membership(&room_id, &alice)
+        .await
+        .unwrap()
+        .expect("the knock is held out of band");
+    assert_eq!(stub.membership, Membership::Knock);
+    assert_eq!(stub.event.event_id, member.event_id);
+
+    let (status, sync) = get(&a_router, "/_matrix/client/v3/sync").await;
+    assert_eq!(status, StatusCode::OK, "{sync:?}");
+    let knock_state = sync["rooms"]["knock"][room_id.as_str()]["knock_state"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("rooms.knock entry: {sync}"))
+        .clone();
+    assert!(
+        knock_state.iter().any(|e| e["type"] == "m.room.create"),
+        "{knock_state:?}"
+    );
+    assert!(
+        knock_state
+            .iter()
+            .any(|e| e["type"] == "m.room.name" && e["content"]["name"] == "Knock Knock"),
+        "{knock_state:?}"
+    );
+    assert!(
+        knock_state.iter().any(|e| e["type"] == "m.room.member"
+            && e["state_key"] == alice.as_str()
+            && e["content"]["membership"] == "knock"),
+        "{knock_state:?}"
+    );
+    assert!(
+        knock_state
+            .iter()
+            .all(|e| e.get("origin_server_ts").is_none()),
+        "{knock_state:?}"
+    );
+    assert!(sync["rooms"]["join"][room_id.as_str()].is_null(), "{sync}");
+
+    let (status, body) = post_json(
+        &a_router,
+        &format!("/_matrix/client/v3/rooms/{room_id}/leave"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let member = b_store
+        .current_state_event(&room_id, "m.room.member", alice.as_str())
+        .await
+        .unwrap()
+        .expect("alice member on B");
+    assert_eq!(membership_str(&member).as_deref(), Some("leave"));
+    let stub = a_store
+        .get_oob_membership(&room_id, &alice)
+        .await
+        .unwrap()
+        .expect("the completed leave replaces the knock stub");
+    assert_eq!(stub.membership, Membership::Leave);
+    assert_eq!(stub.event.event_id, member.event_id);
+}
+
+/// A resident's refusal (here: the room does not accept knocks) is a 403 to
+/// the client, and nothing is stored.
+#[tokio::test]
+async fn outbound_knock_refused_by_resident_returns_403() {
+    let alice = alice();
+    let (b_name, _b_store, room_id, _invite, _b_tempfile) =
+        serve_resident_with_invite("@someone:else.example", |r| r).await;
+    let (a_store, _a_temp) = fresh_store().await;
+    let a_router = router_with_store(config(), a_store.clone());
+
+    let (status, body) = post_json(
+        &a_router,
+        &format!("/_matrix/client/v3/knock/{room_id}?server_name={b_name}"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert!(
+        a_store
+            .get_oob_membership(&room_id, &alice)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn knock_on_unknown_room_without_via_returns_404() {
+    let (router, _tempfile) = test_router().await;
+    let (status, body) = post_json(
+        &router,
+        "/_matrix/client/v3/knock/!nope:example.org",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+}
+
+/// An out-of-band knock and the throwaway create its room id comes from (the
+/// room is not created in our store).
+fn oob_knock(knocker: &OwnedUserId) -> (OwnedRoomId, neutrino_event::Event) {
+    let create = EventBuilder::new(
+        inviter(),
+        "m.room.create".to_owned(),
+        neutrino_event::base_version().clone(),
+    )
+    .state_key(String::new())
+    .content(json!({ "room_version": ROOM_VERSION_ID }))
+    .build()
+    .expect("build throwaway create");
+    let room_id = create.room_id.clone();
+    let knock = member_pdu(
+        knocker,
+        knocker.as_str(),
+        &room_id,
+        "knock",
+        std::slice::from_ref(&create.event_id),
+    );
+    (room_id, knock)
+}
+
+/// A resident's rejection of our knock reaches us over `/send` (the kicked
+/// user's server is a destination) and replaces the knock stub, so a later
+/// knock is not mistaken for a repeat.
+#[tokio::test]
+async fn send_oob_rejection_of_a_knock_replaces_the_stub() {
+    let (store, _tempfile) = fresh_store().await;
+    let app = router_with_store(config(), store.clone());
+    let alice = alice();
+    let moderator: OwnedUserId = "@mod:remote.example.org".parse().unwrap();
+    let (room_id, knock) = oob_knock(&alice);
+    store
+        .put_oob_membership(&room_id, &alice, &knock, ROOM_VERSION_ID, None)
+        .await
+        .unwrap();
+    let reject = member_pdu(
+        &moderator,
+        alice.as_str(),
+        &room_id,
+        "leave",
+        std::slice::from_ref(&knock.event_id),
+    );
+
+    let (status, body) = put_json(&app, &send_path("reject-knock"), &txn(&[&reject])).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+
+    let stub = store
+        .get_oob_membership(&room_id, &alice)
+        .await
+        .unwrap()
+        .expect("the rejection replaces the knock stub");
+    assert_eq!(stub.membership, Membership::Leave);
+    assert_eq!(stub.event.event_id, reject.event_id);
+    assert!(!store.room_exists(&room_id).await.unwrap());
+}
+
+/// A rejection that does not name the knock in `prev_state_events` could be a
+/// replay against an earlier knock, so it is dropped.
+#[tokio::test]
+async fn send_oob_rejection_not_naming_the_knock_is_ignored() {
+    let (store, _tempfile) = fresh_store().await;
+    let app = router_with_store(config(), store.clone());
+    let alice = alice();
+    let (room_id, knock) = oob_knock(&alice);
+    store
+        .put_oob_membership(&room_id, &alice, &knock, ROOM_VERSION_ID, None)
+        .await
+        .unwrap();
+    let reject = member_pdu(
+        &inviter(),
+        alice.as_str(),
+        &room_id,
+        "leave",
+        &knock.prev_state_events,
+    );
+
+    let (status, body) = put_json(&app, &send_path("stale-reject"), &txn(&[&reject])).await;
+    assert_eq!(status, StatusCode::OK, "body = {body}");
+
+    let stub = store
+        .get_oob_membership(&room_id, &alice)
+        .await
+        .unwrap()
+        .expect("the stub survives");
+    assert_eq!(stub.event.event_id, knock.event_id);
+}
+
+/// Knocking again while knocked keeps the original knock (and its reason),
+/// without a second handshake.
+#[tokio::test]
+async fn outbound_knock_again_while_knocked_is_idempotent() {
+    let alice = alice();
+    let (b_name, b_store, room_id, _b_tempfile) = serve_knockable_resident().await;
+    let (a_store, _a_temp) = fresh_store().await;
+    let a_router = router_with_store(config(), a_store.clone());
+    let path = format!("/_matrix/client/v3/knock/{room_id}?via={b_name}");
+
+    let (status, body) = post_json(&a_router, &path, &json!({ "reason": "first" })).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let first = a_store
+        .get_oob_membership(&room_id, &alice)
+        .await
+        .unwrap()
+        .expect("knock stub");
+
+    let (status, body) = post_json(&a_router, &path, &json!({ "reason": "second" })).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let member = b_store
+        .current_state_event(&room_id, "m.room.member", alice.as_str())
+        .await
+        .unwrap()
+        .expect("alice member on B");
+    assert_eq!(member.event_id, first.event.event_id);
+    let content: Value = serde_json::from_str(member.content.get()).unwrap();
+    assert_eq!(content["reason"], "first");
+}
+
+/// A resident that does not know the room answers `make_knock` with a 404,
+/// which reaches the client as a 404 rather than a gateway failure.
+#[tokio::test]
+async fn outbound_knock_unknown_to_resident_returns_404() {
+    let (b_name, _b_store, _room_id, _b_tempfile) = serve_knockable_resident().await;
+    let (unknown_room, _knock) = oob_knock(&alice());
+    let (a_store, _a_temp) = fresh_store().await;
+    let a_router = router_with_store(config(), a_store);
+
+    let (status, body) = post_json(
+        &a_router,
+        &format!("/_matrix/client/v3/knock/{unknown_room}?via={b_name}"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+    assert_eq!(body["errcode"], "M_NOT_FOUND");
+}
+
+/// `knock_room_state` entries that are not stripped state events are dropped
+/// before the knock is stored; well-formed entries are kept.
+#[tokio::test]
+async fn outbound_knock_drops_malformed_knock_room_state_entries() {
+    use axum::routing::{get as rget, put as rput};
+    // The throwaway knock's DAG pointers name the room's create event.
+    let (room_id, knock) = oob_knock(&alice());
+    let head = knock.prev_state_events[0].clone();
+    let template = json!({
+        "room_version": ROOM_VERSION_ID,
+        "event": { "prev_events": [head], "prev_state_events": [head] },
+    });
+    let knock_room_state = json!({
+        "knock_room_state": [
+            42,
+            { "type": 1 },
+            {
+                "type": "m.room.name",
+                "state_key": "",
+                "sender": inviter(),
+                "content": { "name": "Kept" },
+            },
+        ],
+    });
+    let router = axum::Router::new()
+        .route(
+            "/_matrix/federation/v1/make_knock/{room}/{user}",
+            rget(move || async move { axum::Json(template) }),
+        )
+        .route(
+            "/_matrix/federation/v1/send_knock/{room}/{event}",
+            rput(move || async move { axum::Json(knock_room_state) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_name = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let (a_store, _a_temp) = fresh_store().await;
+    let a_router = router_with_store(config(), a_store.clone());
+
+    let (status, body) = post_json(
+        &a_router,
+        &format!("/_matrix/client/v3/knock/{room_id}?via={b_name}"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let stub = a_store
+        .get_oob_membership(&room_id, &alice())
+        .await
+        .unwrap()
+        .expect("the knock is held out of band");
+    let raw: Value = serde_json::from_str(stub.event.raw.get()).unwrap();
+    let stored = raw["unsigned"]["knock_room_state"]
+        .as_array()
+        .unwrap_or_else(|| panic!("knock_room_state: {raw}"));
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0]["content"]["name"], "Kept");
+}

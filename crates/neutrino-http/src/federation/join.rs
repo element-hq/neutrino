@@ -179,7 +179,7 @@ async fn run_join_dance<S: Store>(
                 // The join is grounded — drop any out-of-band invite stub
                 // that sourced this join. A lingering stub would make a
                 // later `/leave` route through the OOB-invite *decline*
-                // path (`federation::leave::reject_invite`), which leaves
+                // path (`federation::leave::leave_out_of_band`), which leaves
                 // for the inviting server but never updates our own room
                 // state — so the leaver stays `join` in its own view while
                 // peers see `leave`. Best-effort: a stale stub is otherwise
@@ -233,52 +233,11 @@ pub(crate) async fn federated_join_if_remote<S: Store>(
         let app = lock_app(state);
         (app.store.clone(), app.config.server_name.clone())
     };
-
-    let mut candidates: Vec<OwnedServerName> = hints.to_vec();
-
-    // Decide local vs remote join, and source resident candidates:
-    //   * Not hosted                     → ordinary remote join (candidates from
-    //     the `via` hints + any OOB-invite inviter, below).
-    //   * Hosted, ≥1 joined LOCAL member  → our copy is live (we still receive
-    //     the room's events) → local join path, return None.
-    //   * Hosted, 0 joined local members  → our copy is STALE: federation stops
-    //     delivering to a server once its last member leaves, so a re-join must
-    //     go through the remote `send_join` handshake (which transfers the
-    //     resident's current state DAG and re-syncs us) rather than the local
-    //     path, which would build on our stale heads and never reconcile. The
-    //     candidates are the other servers we last knew to be joined.
-    match store.room_exists(room_id).await {
-        Ok(false) => {} // not hosted: ordinary remote join
-        Ok(true) => match store.joined_members(room_id).await {
-            Ok(members) => {
-                let mut have_local_member = false;
-                for uid in members.keys() {
-                    if uid.server_name().as_str() == own_server.as_str() {
-                        have_local_member = true;
-                    } else {
-                        let srv = uid.server_name().to_owned();
-                        if !candidates.contains(&srv) {
-                            candidates.push(srv);
-                        }
-                    }
-                }
-                // A live local member means our view is current — local join.
-                if have_local_member {
-                    return None;
-                }
-            }
-            Err(e) => {
-                return Some(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "M_UNKNOWN",
-                    &e.to_string(),
-                ));
-            }
-        },
-        // A storage fault checking existence falls through to the local path
-        // (which surfaces it as a 500).
-        Err(_) => return None,
-    }
+    let mut candidates = match resident_candidates(state, room_id, hints).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return None,
+        Err(resp) => return Some(resp),
+    };
 
     // A pending OOB invite supplies the inviter's server as a fallback candidate
     // (the client cannot supply a `via` for a v12 room id). A storage fault is a
@@ -286,7 +245,7 @@ pub(crate) async fn federated_join_if_remote<S: Store>(
     match store.get_oob_membership(room_id, user).await {
         Ok(Some(oob)) if oob.membership == Membership::Invite => {
             let inviter = oob.event.sender.server_name().to_owned();
-            if !candidates.contains(&inviter) {
+            if !candidates.contains(&inviter) && inviter.as_str() != own_server {
                 candidates.push(inviter);
             }
         }
@@ -300,13 +259,70 @@ pub(crate) async fn federated_join_if_remote<S: Store>(
         }
     }
 
-    // Never target ourselves — a stale member list (or a stray hint) could name
-    // our own server, and a self-directed make_join would be nonsensical.
-    candidates.retain(|c| c.as_str() != own_server.as_str());
     if candidates.is_empty() {
         return None;
     }
     Some(federated_join(state, user.to_owned(), room_id, &candidates).await)
+}
+
+/// The resident servers a membership handshake for `room_id` may go through:
+/// `hints` (explicit `?via=`), plus, for a room we hold a stale copy of, the
+/// other servers we last knew to be joined. Never our own server.
+///
+/// Returns:
+///   - `Ok(None)` when our copy of the room is live — a local member is
+///     joined, so the change goes through the local path — or a storage fault
+///     checking existence (which the local path surfaces as a 500);
+///   - `Ok(Some(_))` otherwise (possibly empty), and
+///   - `Err(_)` with a ready 500 on a storage fault reading members.
+///
+/// Our copy is stale when no local member is joined: federation stops
+/// delivering to a server once its last member leaves, so a re-join must go
+/// through the remote handshake (which re-syncs us) rather than the local
+/// path, which would build on our stale heads and never reconcile.
+pub(crate) async fn resident_candidates<S: Store>(
+    state: &AppState<S>,
+    room_id: &RoomId,
+    hints: &[OwnedServerName],
+) -> Result<Option<Vec<OwnedServerName>>, Response> {
+    let (store, own_server) = {
+        let app = lock_app(state);
+        (app.store.clone(), app.config.server_name.clone())
+    };
+    let mut candidates: Vec<OwnedServerName> = hints.to_vec();
+    match store.room_exists(room_id).await {
+        Ok(false) => {}
+        Ok(true) => match store.joined_members(room_id).await {
+            Ok(members) => {
+                let mut have_local_member = false;
+                for uid in members.keys() {
+                    if uid.server_name().as_str() == own_server.as_str() {
+                        have_local_member = true;
+                    } else {
+                        let srv = uid.server_name().to_owned();
+                        if !candidates.contains(&srv) {
+                            candidates.push(srv);
+                        }
+                    }
+                }
+                if have_local_member {
+                    return Ok(None);
+                }
+            }
+            Err(e) => {
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "M_UNKNOWN",
+                    &e.to_string(),
+                ));
+            }
+        },
+        Err(_) => return Ok(None),
+    }
+    // A stale member list (or a stray hint) could name our own server, and a
+    // self-directed handshake would be nonsensical.
+    candidates.retain(|c| c.as_str() != own_server.as_str());
+    Ok(Some(candidates))
 }
 
 /// Why a join dance failed, plus how to surface it to the CSAPI client.

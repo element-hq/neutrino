@@ -27,13 +27,13 @@ use crate::error::Error;
 /// `auth_events_json` carries the MSC4242 server-computed auth_events
 /// list — it's not on the wire and not in `json`, so the column is its
 /// authoritative storage.
-pub(crate) const EVENT_COLUMNS: &str = "event_id, room_id, event_type, state_key, sender, origin_server_ts, json, auth_events_json, rejected, soft_failed";
+pub(crate) const EVENT_COLUMNS: &str = "event_id, room_id, event_type, state_key, sender, origin_server_ts, json, auth_events_json, rejected, soft_failed, txn_id";
 
 /// Same as [`EVENT_COLUMNS`] but with an `e.` prefix on each column, for
 /// SELECTs that JOIN `events` aliased as `e` (state, outbox, etc.). Keep
 /// in sync with [`EVENT_COLUMNS`] — one is just the prefixed sibling of
 /// the other.
-pub(crate) const EVENT_COLUMNS_PREFIXED: &str = "e.event_id, e.room_id, e.event_type, e.state_key, e.sender, e.origin_server_ts, e.json, e.auth_events_json, e.rejected, e.soft_failed";
+pub(crate) const EVENT_COLUMNS_PREFIXED: &str = "e.event_id, e.room_id, e.event_type, e.state_key, e.sender, e.origin_server_ts, e.json, e.auth_events_json, e.rejected, e.soft_failed, e.txn_id";
 
 /// Row-shape wrapper around an [`Event`].
 ///
@@ -163,6 +163,7 @@ impl TryFrom<&Row<'_>> for EventRow<'static> {
         let auth_events_json: String = row.get("auth_events_json")?;
         let rejected: bool = row.get("rejected")?;
         let soft_failed: bool = row.get("soft_failed")?;
+        let transaction_id: Option<String> = row.get("txn_id")?;
 
         let event_id = OwnedEventId::try_from(event_id)
             .map_err(|e| Error::Internal(format!("malformed event_id in DB row: {e}")))?;
@@ -197,6 +198,7 @@ impl TryFrom<&Row<'_>> for EventRow<'static> {
             auth_events,
             rejected,
             soft_failed,
+            transaction_id,
             raw,
         })))
     }
@@ -435,8 +437,8 @@ impl<'a> EventRow<'a> {
             Some(pos) => {
                 tx.execute(
                     "INSERT INTO events \
-                     (stream_pos, event_id, room_id, event_type, state_key, sender, origin_server_ts, json, auth_events_json, rejected, soft_failed) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (stream_pos, event_id, room_id, event_type, state_key, sender, origin_server_ts, json, auth_events_json, rejected, soft_failed, txn_id) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         pos,
                         self.event_id.as_str(),
@@ -449,6 +451,7 @@ impl<'a> EventRow<'a> {
                         auth_events_json,
                         self.rejected,
                         self.soft_failed,
+                        self.transaction_id,
                     ],
                 )?;
                 pos
@@ -456,8 +459,8 @@ impl<'a> EventRow<'a> {
             None => {
                 tx.execute(
                     "INSERT INTO events \
-                     (event_id, room_id, event_type, state_key, sender, origin_server_ts, json, auth_events_json, rejected, soft_failed) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (event_id, room_id, event_type, state_key, sender, origin_server_ts, json, auth_events_json, rejected, soft_failed, txn_id) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         self.event_id.as_str(),
                         self.room_id.as_str(),
@@ -469,6 +472,7 @@ impl<'a> EventRow<'a> {
                         auth_events_json,
                         self.rejected,
                         self.soft_failed,
+                        self.transaction_id,
                     ],
                 )?;
                 tx.last_insert_rowid()

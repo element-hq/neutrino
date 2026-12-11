@@ -12,7 +12,7 @@
 //! joining server neither has nor needs the state DAG to produce a valid id.
 //!
 //! No `join_authorised_via_users_server` (restricted rooms are out of scope — a
-//! `restricted`/`knock` join rule is refused 403 here). The `X-Matrix` origin is
+//! `restricted` join rule is refused 403 here). The `X-Matrix` origin is
 //! authenticated and must own the joining user (see handler).
 
 use axum::{
@@ -47,8 +47,8 @@ pub(crate) struct ResponseBody {
 /// 2. Negotiate the room version: the room must exist (else 404) and our
 ///    version must appear in the requester's `?ver=` list (else 400
 ///    `M_INCOMPATIBLE_ROOM_VERSION`).
-/// 3. Join-rules pre-check against current state (banned ⇒ 403; invite-only and
-///    not invited ⇒ 403; `public` ⇒ allow; `restricted`/`knock` ⇒ 403, out of
+/// 3. Join-rules pre-check against current state (banned ⇒ 403; invite-only or
+///    knock and not invited ⇒ 403; `public` ⇒ allow; `restricted` ⇒ 403, out of
 ///    scope). Fail-fast only — `send_join`'s apply is authoritative.
 /// 4. Build the `m.room.member`/`join` template on the current heads (no
 ///    persist) and return it with `room_version`.
@@ -130,8 +130,8 @@ pub(crate) fn ver_includes(raw: Option<&str>, want: &str) -> bool {
 }
 
 /// Join-rules pre-check. Reads the user's current member event once (ban +
-/// invite) and the room's join rule. Out-of-scope rules (`restricted`,
-/// `knock`) are refused.
+/// invite) and the room's join rule. The out-of-scope `restricted` rules are
+/// refused.
 async fn check_can_join(
     store: &impl StateStore,
     room_id: &ruma::RoomId,
@@ -153,18 +153,18 @@ async fn check_can_join(
 
     match join_rule.as_str() {
         "public" => Ok(()),
-        // Default and invite-only: a currently-invited user may join — and so
-        // may an already-`join`ed user (a re-`make_join`, e.g. after the
+        // Default, invite-only and knock: a currently-invited user may join —
+        // and so may an already-`join`ed user (a re-`make_join`, e.g. after the
         // joining server lost its DB), matching auth rule 5.3.4 which the
         // authoritative apply at `send_join` enforces.
-        "invite" => {
+        "invite" | "knock" => {
             if matches!(membership.as_deref(), Some("invite") | Some("join")) {
                 Ok(())
             } else {
                 Err(FedError::Forbidden("you are not invited to this room"))
             }
         }
-        // restricted / knock are out of scope for this server.
+        // restricted rules are out of scope for this server.
         _ => Err(FedError::Forbidden(
             "this room's join rule is not supported",
         )),

@@ -111,7 +111,7 @@ pub(crate) async fn handle<S: Store>(
     // Merge the envelope's `invite_room_state` into the event's `unsigned` (the
     // sync invite path reads it from there). `unsigned` is outside the reference
     // hash, so this leaves the computed event_id unchanged.
-    let raw = merge_invite_room_state(body.event, body.invite_room_state);
+    let raw = merge_stripped_state(body.event, "invite_room_state", body.invite_room_state);
 
     // Parse + compute the event id. `auth_events` start empty — they are
     // never on the v12 wire. A `Wire::Rejected` invite (state-independent
@@ -223,10 +223,10 @@ pub(crate) async fn handle<S: Store>(
 
 // ── Outbound: we are the resident inviting a remote user ──────────────────────
 
-/// Current-state types worth giving the invitee to render the room with
-/// (spec `unsigned.invite_room_state`). A curated subset; the inviter's own
-/// member event is added separately so the invitee sees who invited them.
-const INVITE_ROOM_STATE_TYPES: &[&str] = &[
+/// Current-state types worth giving an invitee or knocker to render the room
+/// with (spec `invite_room_state` / `knock_room_state`). A curated subset; an
+/// invite adds the inviter's member event separately.
+const STRIPPED_STATE_TYPES: &[&str] = &[
     "m.room.create",
     "m.room.join_rules",
     "m.room.canonical_alias",
@@ -307,7 +307,7 @@ pub(crate) async fn federated_invite<S: Store>(
             );
         }
     };
-    let irs = build_invite_room_state(&*store, room_id, &sender).await;
+    let irs = stripped_room_state(&*store, room_id, Some(&sender)).await;
     let returned = match client
         .invite(
             target.server_name(),
@@ -414,57 +414,65 @@ pub(crate) async fn federated_invite<S: Store>(
     }
 }
 
-/// Build the stripped `invite_room_state` from current room state: the curated
-/// rendering types plus the inviter's own member event, each reduced to a
-/// StrippedStateEvent (`type` / `state_key` / `sender` / `content`). Re-stripped
-/// here on egress rather than trusting any stored stripped form.
-async fn build_invite_room_state(
+/// Build stripped room state (`invite_room_state` / `knock_room_state`) from
+/// current room state: the curated rendering types plus `member`'s member
+/// event, if given, each reduced to a StrippedStateEvent (`type` / `state_key` / `sender`
+/// / `content`). Re-stripped here on egress rather than trusting any stored
+/// stripped form.
+pub(crate) async fn stripped_room_state(
     store: &impl StateStore,
     room_id: &RoomId,
-    inviter: &UserId,
-) -> Vec<Value> {
+    member: Option<&UserId>,
+) -> Vec<Raw<AnyStrippedStateEvent>> {
     let Ok(state) = store.current_room_state(room_id).await else {
-        warn!(%room_id, "invite_room_state: could not read current room state; sending an empty room preview");
+        warn!(%room_id, "stripped room state: could not read current room state; sending an empty room preview");
         return Vec::new();
     };
     let mut out = Vec::new();
     for ((event_type, state_key), ev) in &state {
-        let keep = INVITE_ROOM_STATE_TYPES.contains(&event_type.as_str())
-            || (event_type == "m.room.member" && state_key.as_str() == inviter.as_str());
+        let keep = STRIPPED_STATE_TYPES.contains(&event_type.as_str())
+            || (event_type == "m.room.member"
+                && member.is_some_and(|m| state_key.as_str() == m.as_str()));
         if !keep {
             continue;
         }
-        if let Ok(stripped) = Raw::<AnyStrippedStateEvent>::try_from(ev)
-            && let Ok(v) = serde_json::to_value(&stripped)
-        {
-            out.push(v);
+        if let Ok(stripped) = Raw::<AnyStrippedStateEvent>::try_from(ev) {
+            out.push(stripped);
         } else {
-            debug!(%room_id, %event_type, %state_key, "invite_room_state: could not strip event; omitting from the room preview");
+            debug!(%room_id, %event_type, %state_key, "stripped room state: could not strip event; omitting from the room preview");
         }
     }
     out
 }
 
-/// Merge the v2 envelope's `invite_room_state` into the event's
-/// `unsigned.invite_room_state`, so the sync invite path (which reads it from
-/// `unsigned`) surfaces it. `unsigned` is outside the reference hash, so this
-/// does not change the computed event id. An empty `irs` is a no-op — the event
-/// is returned untouched (preserving any `unsigned` the sender already set).
-/// Any JSON fault degrades to the original event (the invite still works, just
-/// without a room preview) rather than failing the request.
-fn merge_invite_room_state(
+/// Merge stripped room state (the v2 invite envelope's `invite_room_state`, or
+/// a `send_knock` response's `knock_room_state`) into the event's
+/// `unsigned.{key}`, where the sync path reads it. `unsigned` is outside the
+/// reference hash, so this does not change the computed event id. An empty
+/// `irs` is a no-op — the event is returned untouched (preserving any
+/// `unsigned` the sender already set). Any JSON fault degrades to the original
+/// event (the membership still works, just without a room preview) rather
+/// than failing the request.
+pub(crate) fn merge_stripped_state(
     event: Box<RawJsonValue>,
+    key: &str,
     irs: Vec<Box<RawJsonValue>>,
 ) -> Box<RawJsonValue> {
     if irs.is_empty() {
         return event;
     }
     let Ok(mut v) = serde_json::from_str::<Value>(event.get()) else {
-        debug!("invite_room_state merge skipped: event body is not valid JSON");
+        debug!(
+            key,
+            "stripped state merge skipped: event body is not valid JSON"
+        );
         return event;
     };
     let Some(obj) = v.as_object_mut() else {
-        debug!("invite_room_state merge skipped: event body is not a JSON object");
+        debug!(
+            key,
+            "stripped state merge skipped: event body is not a JSON object"
+        );
         return event;
     };
     let arr: Vec<Value> = irs
@@ -475,7 +483,7 @@ fn merge_invite_room_state(
         .entry("unsigned")
         .or_insert_with(|| Value::Object(Default::default()));
     if let Some(uobj) = unsigned.as_object_mut() {
-        uobj.insert("invite_room_state".to_owned(), Value::Array(arr));
+        uobj.insert(key.to_owned(), Value::Array(arr));
     }
     RawJsonValue::from_string(v.to_string()).unwrap_or(event)
 }

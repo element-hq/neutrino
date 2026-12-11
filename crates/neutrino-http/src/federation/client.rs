@@ -22,6 +22,8 @@ use neutrino_event::{EventSigner, SIGNING_KEY_ID};
 use neutrino_lb::GROUP_HEADER;
 use reqwest::{Client, Method, Url};
 use ruma::canonical_json::{CanonicalJsonObject, CanonicalJsonValue};
+use ruma::events::AnyStrippedStateEvent;
+use ruma::serde::Raw;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, ServerName, UserId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -487,7 +489,7 @@ impl FederationClient {
         event_id: &EventId,
         event: &RawJsonValue,
         room_version: &str,
-        invite_room_state: &[Value],
+        invite_room_state: &[Raw<AnyStrippedStateEvent>],
     ) -> Result<InviteResponse, FederationClientError> {
         info!(target: "neutrino_http", %dest, %room_id, %event_id, "outbound PUT /_matrix/federation/v2/invite");
         let mut url = Url::parse(&format!(
@@ -577,6 +579,69 @@ impl FederationClient {
         }
         Ok(())
     }
+
+    /// `GET http://{dest}/_matrix/federation/v1/make_knock/{room}/{user}?ver={ver}`
+    /// — request a knock template from the resident (the first half of the
+    /// knock handshake). Version negotiation is as [`Self::make_join`].
+    pub(crate) async fn make_knock(
+        &self,
+        dest: &ServerName,
+        room_id: &RoomId,
+        user_id: &UserId,
+        vers: &[&str],
+    ) -> Result<MakeKnockResponse, FederationClientError> {
+        info!(target: "neutrino_http", %dest, %room_id, %user_id, "outbound GET /_matrix/federation/v1/make_knock");
+        let mut url = Url::parse(&format!(
+            "{}/_matrix/federation/v1/make_knock",
+            self.base_url(dest)
+        ))
+        .map_err(|_| FederationClientError::InvalidUrl)?;
+        url.path_segments_mut()
+            .map_err(|()| FederationClientError::InvalidUrl)?
+            .push(room_id.as_str())
+            .push(user_id.as_str());
+        for ver in vers {
+            url.query_pairs_mut().append_pair("ver", ver);
+        }
+
+        let resp = self
+            .send(self.request(Method::GET, url, dest, None::<&Value>)?)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(non_2xx_error(resp, dest, "GET /make_knock").await);
+        }
+        parse_2xx::<MakeKnockResponse>(resp, dest, "GET /make_knock").await
+    }
+
+    /// `PUT http://{dest}/_matrix/federation/v1/send_knock/{room}/{event_id}`
+    /// carrying the completed knock `event` — the second half of the knock
+    /// handshake. Returns the resident's stripped `knock_room_state`.
+    pub(crate) async fn send_knock(
+        &self,
+        dest: &ServerName,
+        room_id: &RoomId,
+        event_id: &EventId,
+        event: &RawJsonValue,
+    ) -> Result<SendKnockResponse, FederationClientError> {
+        info!(target: "neutrino_http", %dest, %room_id, %event_id, "outbound PUT /_matrix/federation/v1/send_knock");
+        let mut url = Url::parse(&format!(
+            "{}/_matrix/federation/v1/send_knock",
+            self.base_url(dest)
+        ))
+        .map_err(|_| FederationClientError::InvalidUrl)?;
+        url.path_segments_mut()
+            .map_err(|()| FederationClientError::InvalidUrl)?
+            .push(room_id.as_str())
+            .push(event_id.as_str());
+
+        let resp = self
+            .send(self.request(Method::PUT, url, dest, Some(&event))?)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(non_2xx_error(resp, dest, "PUT /send_knock").await);
+        }
+        parse_2xx::<SendKnockResponse>(resp, dest, "PUT /send_knock").await
+    }
 }
 
 /// Drain a non-2xx federation response into a [`FederationClientError::Status`],
@@ -622,7 +687,7 @@ async fn parse_2xx<T: DeserializeOwned>(
 struct InviteRequest<'a> {
     event: &'a RawJsonValue,
     room_version: &'a str,
-    invite_room_state: &'a [Value],
+    invite_room_state: &'a [Raw<AnyStrippedStateEvent>],
 }
 
 /// Deserialized `make_join` response (mirror of the inbound
@@ -660,6 +725,22 @@ pub(crate) struct InviteResponse {
 pub(crate) struct MakeLeaveResponse {
     pub(crate) event: Box<RawJsonValue>,
     pub(crate) room_version: String,
+}
+
+/// Deserialized `make_knock` response (mirror of the inbound
+/// `make_knock::ResponseBody`).
+#[derive(Deserialize)]
+pub(crate) struct MakeKnockResponse {
+    pub(crate) event: Box<RawJsonValue>,
+    pub(crate) room_version: String,
+}
+
+/// Deserialized `send_knock` response (mirror of the inbound
+/// `send_knock::ResponseBody`).
+#[derive(Deserialize)]
+pub(crate) struct SendKnockResponse {
+    #[serde(default)]
+    pub(crate) knock_room_state: Vec<Box<RawJsonValue>>,
 }
 
 /// Map the reqwest-backed client error onto the engine's neutral
