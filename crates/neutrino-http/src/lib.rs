@@ -1889,6 +1889,8 @@ enum CreateRoomError {
     NotApplied,
     #[error("malformed initial_state: {0}")]
     InitialState(#[from] serde_json::Error),
+    #[error("power_level_content_override is not an object")]
+    PowerLevelOverride,
     /// An event built from client-supplied `initial_state` content failed
     /// validation.
     #[error("invalid initial_state event: {0}")]
@@ -1915,7 +1917,7 @@ impl CreateRoomError {
 
     fn status(&self) -> (StatusCode, &'static str) {
         match self {
-            Self::InitialState(_) | Self::InvalidContent(_) => {
+            Self::InitialState(_) | Self::PowerLevelOverride | Self::InvalidContent(_) => {
                 (StatusCode::BAD_REQUEST, "M_BAD_JSON")
             }
             Self::InvalidState(_) | Self::Rejected(_) => {
@@ -1971,6 +1973,10 @@ impl InitialState {
     fn take(&mut self, event_type: &StateEventType) -> Option<Value> {
         self.0.remove(event_type)
     }
+
+    fn or_insert(&mut self, event_type: StateEventType, content: Value) {
+        self.0.entry(event_type).or_insert(content);
+    }
 }
 
 /// Pull the persisted (`auth_events`-stamped) event out of `apply_pdu`'s
@@ -1999,8 +2005,9 @@ fn persisted_event(effects: Vec<Effect>) -> Result<Arc<Event>, CreateRoomError> 
 /// `initial_state`. By default `join_rules` is taken from the request's
 /// `preset` (or `visibility` when no preset is given — see [`join_rule_for`])
 /// and `history_visibility` is `shared`, which every standard preset agrees
-/// on. Aliases, guest access, and `power_level_content_override` are not
-/// honoured.
+/// on. `power_level_content_override` applies only when `initial_state` sets
+/// no power levels (see [`overridden_power_levels`]). Aliases and guest access
+/// are not honoured.
 fn build_initial_events(
     sender: &OwnedUserId,
     body: &Value,
@@ -2021,6 +2028,9 @@ fn build_initial_events(
         .build()?;
 
     let mut initial_state = InitialState::from_body(body)?;
+    if let Some(content) = overridden_power_levels(body)? {
+        initial_state.or_insert(StateEventType::RoomPowerLevels, content);
+    }
 
     let mut room = RoomCore::new(create.room_id.clone(), version);
     let mut provider = InMemoryStateProvider::new();
@@ -2122,10 +2132,16 @@ fn build_initial_events(
 /// `creation_content.additional_creators`, never substituted for them. The
 /// creator is never listed (`invite_targets` drops them) and the list is
 /// sorted + deduplicated, since rule 1.4 only demands valid user ids.
-/// Malformed entries are dropped, matching `invite_targets`. No other
-/// `creation_content` key is read.
+/// Malformed entries are dropped, matching `invite_targets`. Of the other
+/// `creation_content` keys, only a string `type` (the room type) is read.
 fn create_content(sender: &OwnedUserId, body: &Value, version: &RoomVersion) -> Value {
     let mut content = json!({ "room_version": version.id });
+    if let Some(room_type) = body
+        .pointer("/creation_content/type")
+        .and_then(Value::as_str)
+    {
+        content["type"] = json!(room_type);
+    }
     let mut creators: Vec<String> = body
         .pointer("/creation_content/additional_creators")
         .and_then(Value::as_array)
@@ -2179,6 +2195,23 @@ fn default_power_levels() -> Value {
         "users_default": 0,
         "notifications": { "room": 50 },
     })
+}
+
+/// [`default_power_levels`] with each top-level key of the request's
+/// `power_level_content_override` replacing its own, or `None` when the
+/// request has no override.
+fn overridden_power_levels(body: &Value) -> Result<Option<Value>, CreateRoomError> {
+    let Some(overrides) = body.get("power_level_content_override") else {
+        return Ok(None);
+    };
+    let Value::Object(overrides) = overrides else {
+        return Err(CreateRoomError::PowerLevelOverride);
+    };
+    let mut content = default_power_levels();
+    for (key, value) in overrides {
+        content[key] = value.clone();
+    }
+    Ok(Some(content))
 }
 
 /// Resolve the `join_rule` for a new room from the createRoom request, per
@@ -3572,5 +3605,90 @@ mod tests {
             initial_content(&initial, "m.room.topic"),
             json!({ "topic": "second" })
         );
+    }
+
+    #[test]
+    fn create_content_sets_the_room_type_from_creation_content() {
+        let sender: OwnedUserId = "@alice:127.0.0.1".parse().expect("user id");
+        let version = neutrino_event::room_version::base_version();
+
+        let content = create_content(
+            &sender,
+            &json!({ "creation_content": { "type": "m.space" } }),
+            version,
+        );
+        assert_eq!(content["type"], "m.space");
+
+        for creation_content in [json!({}), json!({ "type": 7 })] {
+            let content = create_content(
+                &sender,
+                &json!({ "creation_content": creation_content }),
+                version,
+            );
+            assert!(content.get("type").is_none(), "{creation_content}");
+        }
+    }
+
+    /// Each top-level key of the override replaces the default's; the other
+    /// defaults are kept.
+    #[test]
+    fn build_initial_events_applies_power_level_content_override() {
+        let initial = initial_events_for(&json!({
+            "power_level_content_override": {
+                "users": { "@bob:127.0.0.1": 100 },
+                "events": { "m.room.topic": 0 },
+            },
+        }))
+        .expect("build initial events");
+
+        let content = initial_content(&initial, "m.room.power_levels");
+        assert_eq!(content["users"], json!({ "@bob:127.0.0.1": 100 }));
+        assert_eq!(content["events"], json!({ "m.room.topic": 0 }));
+        assert_eq!(content["ban"], 50);
+    }
+
+    #[test]
+    fn build_initial_events_initial_state_power_levels_replace_the_override() {
+        let initial = initial_events_for(&json!({
+            "power_level_content_override": { "ban": 0 },
+            "initial_state": [
+                { "type": "m.room.power_levels", "state_key": "", "content": { "kick": 0 } },
+            ],
+        }))
+        .expect("build initial events");
+
+        assert_eq!(
+            initial_content(&initial, "m.room.power_levels"),
+            json!({ "kick": 0 })
+        );
+    }
+
+    #[test]
+    fn build_initial_events_refuses_an_override_naming_the_creator() {
+        let err = initial_events_for(&json!({
+            "power_level_content_override": { "users": { "@alice:127.0.0.1": 100 } },
+        }))
+        .expect_err("creator named in users");
+
+        assert_eq!(
+            err.status(),
+            (StatusCode::BAD_REQUEST, "M_INVALID_ROOM_STATE")
+        );
+    }
+
+    #[test]
+    fn build_initial_events_rejects_a_malformed_override() {
+        for power_level_content_override in [json!("x"), json!({ "ban": "high" })] {
+            let err = initial_events_for(&json!({
+                "power_level_content_override": power_level_content_override,
+            }))
+            .expect_err("malformed override");
+
+            assert_eq!(
+                err.status(),
+                (StatusCode::BAD_REQUEST, "M_BAD_JSON"),
+                "{power_level_content_override}"
+            );
+        }
     }
 }
