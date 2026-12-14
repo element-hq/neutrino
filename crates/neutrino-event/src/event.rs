@@ -84,8 +84,16 @@ impl Event {
     /// `content.membership` / `content.join_rule` should go through, rather
     /// than re-deserialising `content` ad hoc.
     pub fn content_str(&self, key: &str) -> Option<String> {
+        self.content_value(key)
+            .and_then(|v| v.as_str().map(str::to_owned))
+    }
+
+    /// Read a field of any JSON type from the event's `content`. See
+    /// [`content_str`](Self::content_str).
+    pub fn content_value(&self, key: &str) -> Option<serde_json::Value> {
         serde_json::from_str::<serde_json::Value>(self.content.get())
-            .ok()
-            .and_then(|c| c.get(key).and_then(|v| v.as_str()).map(str::to_owned))
+            .ok()?
+            .get_mut(key)
+            .map(serde_json::Value::take)
     }
 }

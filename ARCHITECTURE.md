@@ -67,7 +67,8 @@ Each states the rule, who keeps it, who relies on it, and what breaks without it
 
 ### Federated membership
 
-- **A remote `make_*` template is never echoed.** Only its `prev_events`/`prev_state_events` are read; the event is rebuilt through `EventBuilder` (`complete_membership_template`). Reusing template fields would let a resident author events as our user.
+- **A remote `make_*` template is never echoed.** Only its `prev_events`/`prev_state_events` are read, plus a `make_join` template's `join_authorised_via_users_server` when it names a user on that resident; the event is rebuilt through `EventBuilder` (`complete_membership_template`). Reusing template fields would let a resident author events as our user.
+- **A restricted join names an authoriser only on the judging server's word.** The local `/join`, `make_join` and `send_join` judge the allow condition on our own state of the allowed rooms (`restricted::JoinVerdict`). `send_join` re-judges a join that names one of our users, and that user's power to invite, before it persists or returns the join with our signature, because the joining server builds the content. Auth rule 5.3.5 checks only the authoriser's membership and power, and rule 5.2 (the authoriser's server signed it) is checked at signed admission (`UnverifiedWire::verify`), where a failure drops the event like any signature failure (a relay could strip the signature without changing the id), so in trusted mode an authoriser's claim rests on the honest mesh. Member events the server authors for any other reason drop the key.
 - **A `send_join` response must be a closed state DAG**, and its `event` must be our join by derived id. Co-signing touches only `signatures`, so ids survive the round trip.
 
 ### Transport and trust

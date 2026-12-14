@@ -24,7 +24,9 @@
 //!   `validate::validate_pdu` via `check_power_levels`
 //!   (`FormatError::PowerLevelsBadIntField`, `PowerLevelsBadObjectField`,
 //!   `PowerLevelsBadUsers`).
-//! - Signature checks (rule 5.2, third-party `signed.*`) — not implemented.
+//! - Rule 5.2 (`join_authorised_via_users_server` signature) —
+//!   `UnverifiedWire::verify`, in signed deployments only.
+//! - Third-party invite `signed.*` signature checks — not implemented.
 //!
 //! `check_auth_rules` is a pure function over an `Event` and a fully-resolved
 //! `StateMap<Arc<Event>>` (state-before-event). The caller is responsible for
@@ -238,7 +240,7 @@ impl<'a> AuthContext<'a> {
     }
 
     /// Current membership of `user`, or `None` if absent.
-    fn membership(&self, user: &UserId) -> Option<String> {
+    pub(crate) fn membership(&self, user: &UserId) -> Option<String> {
         let ev = self
             .state
             .get(&("m.room.member".to_string(), user.as_str().to_string()))?;
@@ -257,7 +259,7 @@ impl<'a> AuthContext<'a> {
     /// "no event present" fallback. We default to `invite` to match
     /// synapse's `event_auth.py` behaviour — this is the most restrictive
     /// reasonable default and matches the rule 5.3.4 invite/knock branch.
-    fn join_rule(&self) -> String {
+    pub(crate) fn join_rule(&self) -> String {
         self.state
             .get(&("m.room.join_rules".to_string(), String::new()))
             .and_then(|ev| {
@@ -267,6 +269,13 @@ impl<'a> AuthContext<'a> {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "invite".to_owned())
+    }
+
+    /// Whether `user` may authorise a restricted join (rule 5.3.5.2): joined,
+    /// with power to invite.
+    pub(crate) fn can_authorise_join(&self, user: &UserId) -> bool {
+        self.membership(user).as_deref() == Some("join")
+            && self.user_power(user) >= self.power_levels.invite
     }
 
     /// Required power level for `event`'s type. State events use
@@ -421,7 +430,8 @@ fn check_rule_5_member(member_event: &Event, ctx: &AuthContext) -> Result<(), Au
     // validate::check_member (FormatError::MemberMissingStateKey /
     // MemberMissingMembership) — the `.expect()`s below are guaranteed safe
     // for events that reach the state-dependent authorization rules.
-    // 5.2 (signature on join_authorised_via_users_server): not checked.
+    // 5.2 (signature on join_authorised_via_users_server): checked at signed
+    // admission by `UnverifiedWire::verify`.
     let state_key = member_event
         .state_key
         .as_deref()
@@ -496,10 +506,7 @@ fn check_rule_5_3_join(
             let authoriser: OwnedUserId = authoriser_str
                 .parse()
                 .map_err(|_| AuthError::Rule5_3_5_RestrictedAuthoriserInvalid)?;
-            if ctx.membership(&authoriser).as_deref() != Some("join") {
-                return Err(AuthError::Rule5_3_5_RestrictedAuthoriserInvalid);
-            }
-            if ctx.user_power(&authoriser) < ctx.power_levels.invite {
+            if !ctx.can_authorise_join(&authoriser) {
                 return Err(AuthError::Rule5_3_5_RestrictedAuthoriserInvalid);
             }
             Ok(())

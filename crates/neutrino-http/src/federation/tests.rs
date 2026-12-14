@@ -4925,6 +4925,7 @@ async fn federated_join_dangling_state_dag_reference_fails_without_registering()
         zara.clone(),
         &room_id,
         &[b],
+        None,
         std::time::Duration::from_millis(800),
     )
     .await;
@@ -5043,6 +5044,7 @@ async fn federated_join_timeline_dangling_state_reference_does_not_fail() {
         zara.clone(),
         &room_id,
         &[b],
+        None,
         std::time::Duration::from_secs(20),
     )
     .await;
@@ -5124,6 +5126,7 @@ async fn federated_join_rejected_by_cascade_fails_fast_with_502() {
         zara.clone(),
         &room_id,
         &[b],
+        None,
         std::time::Duration::from_secs(20),
     )
     .await;
@@ -5218,6 +5221,7 @@ async fn federated_join_foreign_event_in_response_fails_without_registering() {
         zara,
         &room_id,
         &[b],
+        None,
         std::time::Duration::from_millis(800),
     )
     .await;
@@ -5266,6 +5270,7 @@ async fn federated_join_missing_create_in_response_fails_without_registering() {
         zara,
         &room_id,
         &[b],
+        None,
         std::time::Duration::from_millis(500),
     )
     .await;
@@ -5348,6 +5353,7 @@ async fn federated_join_retry_reattaches_to_inflight_dance() {
                 zara,
                 &room_id,
                 &[b],
+                None,
                 std::time::Duration::from_millis(1500),
             )
             .await
@@ -5373,6 +5379,7 @@ async fn federated_join_retry_reattaches_to_inflight_dance() {
             zara.clone(),
             &room_id,
             std::slice::from_ref(&b),
+            None,
             std::time::Duration::from_millis(1),
         );
         tokio::pin!(retry);
@@ -5402,6 +5409,7 @@ async fn federated_join_retry_reattaches_to_inflight_dance() {
         zara,
         &room_id,
         &[b],
+        None,
         std::time::Duration::from_millis(1),
     )
     .await;
@@ -8455,4 +8463,428 @@ async fn outbound_knock_drops_malformed_knock_room_state_entries() {
         .unwrap_or_else(|| panic!("knock_room_state: {raw}"));
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0]["content"]["name"], "Kept");
+}
+
+// ===================================================================
+// Restricted joins — make_join / send_join where we are the resident and
+// the join rule admits members of another room.
+// ===================================================================
+
+/// Distinct creation timestamps, so two rooms seeded by one creator get
+/// distinct (hash-derived) room ids.
+static RESTRICTED_TS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Create a room in `store` as [`seed_room`] does, created by `creator`.
+async fn room_in(
+    store: &SqliteStore,
+    creator: &str,
+    initial: &[(&str, &str, &str, Value)],
+) -> (OwnedRoomId, OwnedEventId) {
+    let create = EventBuilder::new(
+        creator.parse().expect("creator"),
+        "m.room.create".to_owned(),
+        neutrino_event::base_version().clone(),
+    )
+    .state_key(String::new())
+    .content(json!({ "room_version": ROOM_VERSION_ID }))
+    .origin_server_ts(RESTRICTED_TS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    .build()
+    .expect("build create");
+    let room_id = create.room_id.clone();
+    let mut head = create.event_id.clone();
+    let mut events = Vec::new();
+    for (sender, ty, state_key, content) in initial {
+        let ev = EventBuilder::new(
+            sender.parse().expect("sender"),
+            (*ty).to_owned(),
+            neutrino_event::base_version().clone(),
+        )
+        .room_id(room_id.clone())
+        .state_key((*state_key).to_owned())
+        .content(content.clone())
+        .prev_events(vec![head.clone()])
+        .prev_state_events(vec![head.clone()])
+        .build()
+        .expect("build initial state event");
+        head = ev.event_id.clone();
+        events.push(ev);
+    }
+    store
+        .create_room(&create, &events)
+        .await
+        .expect("create_room");
+    (room_id, head)
+}
+
+fn restricted_to(allowed: &RoomId) -> Value {
+    json!({
+        "join_rule": "restricted",
+        "allow": [{ "type": "m.room_membership", "room_id": allowed }],
+    })
+}
+
+struct RestrictedRoom {
+    router: axum::Router,
+    store: Arc<SqliteStore>,
+    room_id: OwnedRoomId,
+    head: OwnedEventId,
+    _tempfile: TempDir,
+}
+
+/// A room created by `creator`, restricted to members of a public room alice
+/// hosts (which zara has joined when `zara_allowed`), followed by `extra`
+/// state.
+async fn seed_restricted_room(
+    creator: &str,
+    zara_allowed: bool,
+    extra: &[(&str, &str, &str, Value)],
+) -> RestrictedRoom {
+    let (store, tempfile) = fresh_store().await;
+    let mut allowed_state = vec![
+        (
+            ALICE,
+            "m.room.member",
+            ALICE,
+            json!({ "membership": "join" }),
+        ),
+        (
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": "public" }),
+        ),
+    ];
+    if zara_allowed {
+        allowed_state.push((ZARA, "m.room.member", ZARA, json!({ "membership": "join" })));
+    }
+    let (allowed, _) = room_in(&store, ALICE, &allowed_state).await;
+    let mut state = vec![
+        (
+            creator,
+            "m.room.member",
+            creator,
+            json!({ "membership": "join" }),
+        ),
+        (creator, "m.room.join_rules", "", restricted_to(&allowed)),
+    ];
+    state.extend(extra.iter().cloned());
+    let (room_id, head) = room_in(&store, creator, &state).await;
+    RestrictedRoom {
+        router: router_with_store(config(), store.clone()),
+        store,
+        room_id,
+        head,
+        _tempfile: tempfile,
+    }
+}
+
+/// A remote join of `user` with `content`, as the joining server would build
+/// it from a template on `head`.
+fn remote_join_with(
+    room_id: &RoomId,
+    head: &OwnedEventId,
+    user: &str,
+    content: Value,
+) -> neutrino_event::Event {
+    let user: OwnedUserId = user.parse().expect("user");
+    EventBuilder::new(
+        user.clone(),
+        "m.room.member".to_owned(),
+        neutrino_event::base_version().clone(),
+    )
+    .room_id(room_id.to_owned())
+    .state_key(user.to_string())
+    .content(content)
+    .prev_events(vec![head.clone()])
+    .prev_state_events(vec![head.clone()])
+    .build()
+    .expect("build remote join")
+}
+
+#[tokio::test]
+async fn make_join_restricted_names_local_authoriser() {
+    let room = seed_restricted_room(ALICE, true, &[]).await;
+    let (status, body) = get(&room.router, &make_join_path(&room.room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body["event"]["content"]["join_authorised_via_users_server"],
+        ALICE
+    );
+}
+
+#[tokio::test]
+async fn make_join_restricted_without_allowed_membership_returns_403() {
+    let room = seed_restricted_room(ALICE, false, &[]).await;
+    let (status, body) = get(&room.router, &make_join_path(&room.room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert_eq!(body["errcode"], "M_FORBIDDEN");
+}
+
+#[tokio::test]
+async fn make_join_restricted_to_a_room_we_are_not_in_cannot_authorise() {
+    let unknown = ruma::owned_room_id!("!unknown:example.org");
+    let room = seed_restricted_room(
+        ALICE,
+        true,
+        &[(ALICE, "m.room.join_rules", "", restricted_to(&unknown))],
+    )
+    .await;
+    let (status, body) = get(&room.router, &make_join_path(&room.room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(body["errcode"], "M_UNABLE_TO_AUTHORISE_JOIN");
+}
+
+#[tokio::test]
+async fn make_join_restricted_allowing_no_room_returns_403() {
+    let room = seed_restricted_room(
+        ALICE,
+        true,
+        &[(
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": "knock_restricted", "allow": [] }),
+        )],
+    )
+    .await;
+    let (status, body) = get(&room.router, &make_join_path(&room.room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+}
+
+#[tokio::test]
+async fn make_join_restricted_without_local_inviter_cannot_grant() {
+    // yan (other.example) created the room; alice, our only member, lacks
+    // invite power.
+    let room = seed_restricted_room(
+        YAN,
+        true,
+        &[
+            (
+                ALICE,
+                "m.room.member",
+                ALICE,
+                json!({ "membership": "join" }),
+            ),
+            (YAN, "m.room.power_levels", "", json!({ "invite": 50 })),
+        ],
+    )
+    .await;
+    let (status, body) = get(&room.router, &make_join_path(&room.room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(body["errcode"], "M_UNABLE_TO_GRANT_JOIN");
+}
+
+#[tokio::test]
+async fn make_join_restricted_invited_user_needs_no_authoriser() {
+    let room = seed_restricted_room(
+        ALICE,
+        false,
+        &[(
+            ALICE,
+            "m.room.member",
+            ZARA,
+            json!({ "membership": "invite" }),
+        )],
+    )
+    .await;
+    let (status, body) = get(&room.router, &make_join_path(&room.room_id, ZARA)).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(
+        body["event"]["content"]
+            .get("join_authorised_via_users_server")
+            .is_none(),
+        "{body:?}"
+    );
+}
+
+#[tokio::test]
+async fn send_join_restricted_with_local_authoriser_is_accepted() {
+    let room = seed_restricted_room(ALICE, true, &[]).await;
+    let join = remote_join_with(
+        &room.room_id,
+        &room.head,
+        ZARA,
+        json!({ "membership": "join", "join_authorised_via_users_server": ALICE }),
+    );
+    let (status, body) = put_event(
+        &room.router,
+        &send_join_path(&room.room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let member = room
+        .store
+        .current_state_event(&room.room_id, "m.room.member", ZARA)
+        .await
+        .unwrap()
+        .expect("zara member row");
+    assert_eq!(member.event_id, join.event_id);
+}
+
+#[tokio::test]
+async fn send_join_restricted_rejudges_allowed_membership() {
+    // The joining server names alice without zara meeting the join rule.
+    let room = seed_restricted_room(ALICE, false, &[]).await;
+    let join = remote_join_with(
+        &room.room_id,
+        &room.head,
+        ZARA,
+        json!({ "membership": "join", "join_authorised_via_users_server": ALICE }),
+    );
+    let (status, body) = put_event(
+        &room.router,
+        &send_join_path(&room.room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+}
+
+#[tokio::test]
+async fn send_join_naming_a_remote_authoriser_returns_400() {
+    let room = seed_restricted_room(
+        ALICE,
+        true,
+        &[(YAN, "m.room.member", YAN, json!({ "membership": "join" }))],
+    )
+    .await;
+    let join = remote_join_with(
+        &room.room_id,
+        &room.head,
+        ZARA,
+        json!({ "membership": "join", "join_authorised_via_users_server": YAN }),
+    );
+    let (status, body) = put_event(
+        &room.router,
+        &send_join_path(&room.room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+}
+
+#[tokio::test]
+async fn send_join_restricted_without_authoriser_is_rejected() {
+    let room = seed_restricted_room(ALICE, true, &[]).await;
+    let join = remote_join(&room.room_id, &room.head, ZARA);
+    let (status, body) = put_event(
+        &room.router,
+        &send_join_path(&room.room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+}
+
+#[tokio::test]
+async fn send_join_restricted_to_a_room_we_are_not_in_cannot_authorise() {
+    let unknown = ruma::owned_room_id!("!unknown:example.org");
+    let room = seed_restricted_room(
+        ALICE,
+        true,
+        &[(ALICE, "m.room.join_rules", "", restricted_to(&unknown))],
+    )
+    .await;
+    let join = remote_join_with(
+        &room.room_id,
+        &room.head,
+        ZARA,
+        json!({ "membership": "join", "join_authorised_via_users_server": ALICE }),
+    );
+    let (status, body) = put_event(
+        &room.router,
+        &send_join_path(&room.room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(body["errcode"], "M_UNABLE_TO_AUTHORISE_JOIN");
+}
+
+#[tokio::test]
+async fn send_join_naming_an_authoriser_without_invite_power_cannot_grant() {
+    // yan (other.example) created the room; alice, the named authoriser,
+    // lacks invite power.
+    let room = seed_restricted_room(
+        YAN,
+        true,
+        &[
+            (
+                ALICE,
+                "m.room.member",
+                ALICE,
+                json!({ "membership": "join" }),
+            ),
+            (YAN, "m.room.power_levels", "", json!({ "invite": 50 })),
+        ],
+    )
+    .await;
+    let join = remote_join_with(
+        &room.room_id,
+        &room.head,
+        ZARA,
+        json!({ "membership": "join", "join_authorised_via_users_server": ALICE }),
+    );
+    let (status, body) = put_event(
+        &room.router,
+        &send_join_path(&room.room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(body["errcode"], "M_UNABLE_TO_GRANT_JOIN");
+}
+
+#[tokio::test]
+async fn send_join_restricted_is_idempotent_on_resend() {
+    let room = seed_restricted_room(ALICE, true, &[]).await;
+    let join = remote_join_with(
+        &room.room_id,
+        &room.head,
+        ZARA,
+        json!({ "membership": "join", "join_authorised_via_users_server": ALICE }),
+    );
+    let path = send_join_path(&room.room_id, &join.event_id);
+    let (s1, b1) = put_event(&room.router, &path, join.raw.get()).await;
+    assert_eq!(s1, StatusCode::OK, "{b1:?}");
+
+    // zara is now joined, so the re-sent join needs no authoriser.
+    let (s2, b2) = put_event(&room.router, &path, join.raw.get()).await;
+    assert_eq!(s2, StatusCode::OK, "{b2:?}");
+    let member = room
+        .store
+        .current_state_event(&room.room_id, "m.room.member", ZARA)
+        .await
+        .unwrap()
+        .expect("zara member row");
+    assert_eq!(member.event_id, join.event_id);
+}
+
+#[tokio::test]
+async fn send_join_naming_an_authoriser_in_an_unrestricted_room_is_accepted() {
+    let room = seed_restricted_room(
+        ALICE,
+        true,
+        &[(
+            ALICE,
+            "m.room.join_rules",
+            "",
+            json!({ "join_rule": "public" }),
+        )],
+    )
+    .await;
+    let join = remote_join_with(
+        &room.room_id,
+        &room.head,
+        ZARA,
+        json!({ "membership": "join", "join_authorised_via_users_server": ALICE }),
+    );
+    let (status, body) = put_event(
+        &room.router,
+        &send_join_path(&room.room_id, &join.event_id),
+        join.raw.get(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
 }

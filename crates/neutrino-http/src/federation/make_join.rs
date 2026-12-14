@@ -11,8 +11,8 @@
 //! **no `auth_events`** — those are server-computed at apply time, so the
 //! joining server neither has nor needs the state DAG to produce a valid id.
 //!
-//! No `join_authorised_via_users_server` (restricted rooms are out of scope — a
-//! `restricted` join rule is refused 403 here). The `X-Matrix` origin is
+//! Under a `restricted` or `knock_restricted` join rule the template names one
+//! of our users in `join_authorised_via_users_server`. The `X-Matrix` origin is
 //! authenticated and must own the joining user (see handler).
 
 use axum::{
@@ -20,12 +20,15 @@ use axum::{
     extract::{Path, RawQuery, State},
     http::HeaderMap,
 };
+use neutrino_event::JOIN_AUTHORISER_FIELD;
+use neutrino_room::join_authorisation::AuthoriserChoice;
 use neutrino_store::StateStore;
-use ruma::{OwnedRoomId, OwnedUserId};
+use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId};
 use serde::Serialize;
 use serde_json::value::RawValue as RawJsonValue;
 
 use crate::federation::{FedError, auth};
+use crate::restricted::JoinVerdict;
 use crate::{AppState, Store, lock_app};
 use neutrino_engine::RoomActorError;
 
@@ -48,8 +51,8 @@ pub(crate) struct ResponseBody {
 ///    version must appear in the requester's `?ver=` list (else 400
 ///    `M_INCOMPATIBLE_ROOM_VERSION`).
 /// 3. Join-rules pre-check against current state (banned ⇒ 403; invite-only or
-///    knock and not invited ⇒ 403; `public` ⇒ allow; `restricted` ⇒ 403, out of
-///    scope). Fail-fast only — `send_join`'s apply is authoritative.
+///    knock and not invited ⇒ 403; `public` ⇒ allow; restricted ⇒ see
+///    [`authoriser`]). Fail-fast only — `send_join`'s apply is authoritative.
 /// 4. Build the `m.room.member`/`join` template on the current heads (no
 ///    persist) and return it with `room_version`.
 pub(crate) async fn handle<S: Store>(
@@ -94,6 +97,13 @@ pub(crate) async fn handle<S: Store>(
 
     // (3) — join-rules gate.
     check_can_join(&*store, &room_id, &user_id).await?;
+    let our_server = OwnedServerName::try_from(our_name.as_str())
+        .map_err(|_| FedError::Internal("this server's name is not a valid server name"))?;
+    let mut content = serde_json::json!({ "membership": "join" });
+    let choice = AuthoriserChoice::BestOf(&our_server);
+    if let Some(authoriser) = authoriser(&*store, &room_id, &user_id, &our_server, choice).await? {
+        content[JOIN_AUTHORISER_FIELD] = serde_json::json!(authoriser);
+    }
 
     // (4) — build the template on the current heads (read-only).
     let template = registry
@@ -102,7 +112,7 @@ pub(crate) async fn handle<S: Store>(
             user_id.clone(),
             "m.room.member".to_owned(),
             Some(user_id.to_string()),
-            serde_json::json!({ "membership": "join" }),
+            content,
         )
         .await
         .map_err(map_build_err)?;
@@ -130,8 +140,8 @@ pub(crate) fn ver_includes(raw: Option<&str>, want: &str) -> bool {
 }
 
 /// Join-rules pre-check. Reads the user's current member event once (ban +
-/// invite) and the room's join rule. The out-of-scope `restricted` rules are
-/// refused.
+/// invite) and the room's join rule. Restricted rules pass here and are judged
+/// by [`authoriser`].
 async fn check_can_join(
     store: &impl StateStore,
     room_id: &ruma::RoomId,
@@ -164,10 +174,31 @@ async fn check_can_join(
                 Err(FedError::Forbidden("you are not invited to this room"))
             }
         }
-        // restricted rules are out of scope for this server.
+        "restricted" | "knock_restricted" => Ok(()),
         _ => Err(FedError::Forbidden(
             "this room's join rule is not supported",
         )),
+    }
+}
+
+/// The user of ours a restricted join names, chosen by `choice`, or `None`
+/// when the join needs none. A join we cannot grant or judge is a 400 the
+/// joining server answers by trying another resident.
+pub(crate) async fn authoriser(
+    store: &impl StateStore,
+    room_id: &ruma::RoomId,
+    user_id: &ruma::UserId,
+    our_server: &ruma::ServerName,
+    choice: AuthoriserChoice<'_>,
+) -> Result<Option<OwnedUserId>, FedError> {
+    match JoinVerdict::judge(store, room_id, user_id, our_server, choice).await? {
+        JoinVerdict::Unrestricted => Ok(None),
+        JoinVerdict::Authorised(authoriser) => Ok(Some(authoriser)),
+        JoinVerdict::NoAuthoriser => Err(FedError::UnableToGrantJoin),
+        JoinVerdict::NotAllowed => Err(FedError::Forbidden(
+            "user is not joined to a room the join rule allows",
+        )),
+        JoinVerdict::Undecidable => Err(FedError::UnableToAuthoriseJoin),
     }
 }
 

@@ -2,7 +2,11 @@ module github.com/kaylendog/neutrino
 
 go 1.25.0
 
-require github.com/matrix-org/complement v0.0.0-20260501190202-bb8d0f025652
+require (
+	github.com/matrix-org/complement v0.0.0-20260501190202-bb8d0f025652
+	github.com/matrix-org/gomatrixserverlib v0.0.0-20250813150445-9f5070a65744
+	github.com/tidwall/gjson v1.18.0
+)
 
 require (
 	github.com/Microsoft/go-winio v0.5.2 // indirect
@@ -18,7 +22,7 @@ require (
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/hashicorp/go-set/v3 v3.0.0 // indirect
-	github.com/matrix-org/gomatrixserverlib v0.0.0-20250813150445-9f5070a65744 // indirect
+	github.com/matrix-org/gomatrix v0.0.0-20220926102614-ceba4d9f7530 // indirect
 	github.com/matrix-org/util v0.0.0-20221111132719-399730281e66 // indirect
 	github.com/moby/docker-image-spec v1.3.1 // indirect
 	github.com/moby/sys/sequential v0.6.0 // indirect
@@ -27,7 +31,6 @@ require (
 	github.com/opencontainers/image-spec v1.0.3-0.20211202183452-c5a74bcca799 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/sirupsen/logrus v1.9.4 // indirect
-	github.com/tidwall/gjson v1.18.0 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.2.1 // indirect
 	github.com/tidwall/sjson v1.2.5 // indirect

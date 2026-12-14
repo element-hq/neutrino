@@ -81,7 +81,7 @@ pub(crate) async fn handle<S: Store>(
     }
 
     let mut event = event;
-    co_sign_if_signed(&state, &mut event, &version)?;
+    co_sign_if_signed(&state, &mut event.raw, &version)?;
 
     registry
         .apply_resident(&room_id, event)

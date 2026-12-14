@@ -22,8 +22,8 @@ use std::sync::Arc;
 use tracing::warn;
 
 use crate::federation::client::{FederationClient, FederationClientError};
-use crate::federation::complete_template_with_content;
 use crate::federation::invite::merge_stripped_state;
+use crate::federation::{complete_template_with_content, parse_membership_template};
 use crate::{AppState, Store, error_response, lock_app};
 
 /// Why one candidate's knock handshake failed. Declared in increasing
@@ -44,8 +44,8 @@ enum KnockFailure {
 impl From<FederationClientError> for KnockFailure {
     fn from(e: FederationClientError) -> Self {
         match e {
-            FederationClientError::Status(403) => KnockFailure::Forbidden,
-            FederationClientError::Status(404) => KnockFailure::NotFound,
+            FederationClientError::Status(403, _) => KnockFailure::Forbidden,
+            FederationClientError::Status(404, _) => KnockFailure::NotFound,
             e => KnockFailure::Gateway(e.to_string()),
         }
     }
@@ -141,7 +141,7 @@ async fn try_knock_via(
         .make_knock(dest, room_id, user, &offered)
         .await
         .map_err(|e| match e {
-            FederationClientError::Status(400) => KnockFailure::IncompatibleRoomVersion,
+            FederationClientError::Status(400, _) => KnockFailure::IncompatibleRoomVersion,
             e => e.into(),
         })?;
     let version = policy
@@ -149,15 +149,18 @@ async fn try_knock_via(
         .get(&template.room_version)
         .cloned()
         .ok_or_else(|| KnockFailure::Gateway("resident room version is unsupported".to_owned()))?;
-    let mut knock = complete_template_with_content(
-        policy,
-        &version,
-        &template.event,
-        room_id,
-        user,
-        content.clone(),
-    )
-    .ok_or_else(|| KnockFailure::Gateway("could not complete the knock template".to_owned()))?;
+    let mut knock = parse_membership_template(&template.event, room_id, user)
+        .and_then(|template| {
+            complete_template_with_content(
+                policy,
+                &version,
+                &template,
+                room_id,
+                user,
+                content.clone(),
+            )
+        })
+        .ok_or_else(|| KnockFailure::Gateway("could not complete the knock template".to_owned()))?;
     let resp = client
         .send_knock(dest, room_id, &knock.event_id, &knock.raw)
         .await?;

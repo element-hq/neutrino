@@ -6,6 +6,7 @@ use thiserror::Error;
 
 pub mod auth_events;
 pub mod auth_rules;
+pub mod join_authorisation;
 pub mod provider;
 pub mod room_core;
 pub mod state_res;

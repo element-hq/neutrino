@@ -57,9 +57,10 @@ pub(crate) enum FederationClientError {
     #[error("federation transport error: {0}")]
     Transport(#[from] reqwest::Error),
     /// The peer answered with a non-2xx status. Carries the raw code so the
-    /// caller can distinguish e.g. a 4xx (give up) from a 5xx (retry).
+    /// caller can distinguish e.g. a 4xx (give up) from a 5xx (retry), and the
+    /// body's Matrix `errcode` when it has one.
     #[error("peer returned HTTP {0}")]
-    Status(u16),
+    Status(u16, Option<String>),
     /// The target URL could not be built from the destination + room id.
     /// Unreachable for a validated `ServerName` + a base `http://` URL, but
     /// surfaced rather than panicked on.
@@ -659,9 +660,18 @@ async fn non_2xx_error(
     // failure degrades to an empty body (logged as `body=""`) — the status is
     // what matters.
     let body = resp.text().await.unwrap_or_default();
+    let errcode = serde_json::from_str::<MatrixErrorBody>(&body)
+        .ok()
+        .map(|b| b.errcode);
     let body: String = body.chars().take(BODY_LOG_LIMIT).collect();
     warn!(target: "neutrino_http", %dest, endpoint, status, %body, "federation peer returned non-2xx");
-    FederationClientError::Status(status)
+    FederationClientError::Status(status, errcode)
+}
+
+/// The `errcode` of a Matrix error response body.
+#[derive(Deserialize)]
+struct MatrixErrorBody {
+    errcode: String,
 }
 
 /// Deserialize a 2xx federation response body, logging the parse error on
@@ -750,7 +760,7 @@ pub(crate) struct SendKnockResponse {
 impl From<FederationClientError> for TransportError {
     fn from(e: FederationClientError) -> Self {
         match e {
-            FederationClientError::Status(code) => TransportError::Status(code),
+            FederationClientError::Status(code, _) => TransportError::Status(code),
             other => TransportError::Transient(other.to_string()),
         }
     }
@@ -1099,7 +1109,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, FederationClientError::Status(500)),
+            matches!(err, FederationClientError::Status(500, _)),
             "got {err:?}"
         );
     }
@@ -1164,7 +1174,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, FederationClientError::Status(404)),
+            matches!(err, FederationClientError::Status(404, _)),
             "got {err:?}"
         );
     }
@@ -1237,7 +1247,7 @@ mod tests {
         let room: OwnedRoomId = room_id!("!room:example.org").to_owned();
         let err = client.backfill(&dest, &room, &[], 10).await.unwrap_err();
         assert!(
-            matches!(err, FederationClientError::Status(404)),
+            matches!(err, FederationClientError::Status(404, _)),
             "got {err:?}"
         );
     }

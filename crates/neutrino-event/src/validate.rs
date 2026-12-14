@@ -167,6 +167,16 @@ pub enum FormatError {
     #[error("signature check failed: {0}")]
     SignatureCheck(String),
 
+    /// v12 rule 5.2: an `m.room.member` whose `join_authorised_via_users_server`
+    /// is not validly signed by that user's server (signed deployments only).
+    #[error("join authoriser signature check failed: {0}")]
+    AuthoriserSignature(String),
+
+    /// v12 rule 5.2: an `m.room.member` whose `join_authorised_via_users_server`
+    /// is not a user id, so no server can sign for it (signed deployments only).
+    #[error("join_authorised_via_users_server is not a user id")]
+    JoinAuthoriserNotUserId,
+
     /// The room version's [`EventIdScheme`](crate::event_id::EventIdScheme)
     /// could not derive an id for this event: the fields its derivation reads
     /// are absent or malformed. Never raised by the base version's reference-hash
@@ -239,6 +249,7 @@ pub fn semantic_verdict(err: &FormatError) -> SemanticVerdict {
         // dropped": provenance failure means the event never enters the
         // system (unlike hash mismatch, which redacts and continues).
         | FormatError::SignatureCheck(_)
+        | FormatError::AuthoriserSignature(_)
         // An event whose id cannot be derived cannot be named, stored or
         // referenced, so it never enters the system.
         | FormatError::EventId(_) => Drop,
@@ -249,7 +260,8 @@ pub fn semantic_verdict(err: &FormatError) -> SemanticVerdict {
         | FormatError::MemberMissingMembership
         | FormatError::PowerLevelsBadIntField(_)
         | FormatError::PowerLevelsBadObjectField(_)
-        | FormatError::PowerLevelsBadUsers => Reject,
+        | FormatError::PowerLevelsBadUsers
+        | FormatError::JoinAuthoriserNotUserId => Reject,
     }
 }
 
@@ -530,20 +542,33 @@ fn content_as_object(content: &RawValue) -> Result<Map<String, Value>, FormatErr
     }
 }
 
-/// The DAG pointers of a `make_join` / `make_leave` **template**: its
-/// `prev_events` and `prev_state_events`, each a well-formed array of event
-/// ids. Nothing else is read — a template is a protoevent, not a PDU, so the
-/// resident may omit `origin_server_ts`, `hashes`, `depth`, or carry fields we
-/// would reject on a real event (gomatrixserverlib emits exactly such a
-/// shape). The caller rebuilds the event around these pointers; it must never
-/// echo any other template field.
-pub fn parse_template_dag_pointers(
-    raw: &RawValue,
-) -> Result<(Vec<OwnedEventId>, Vec<OwnedEventId>), FormatError> {
-    let map: Map<String, Value> = serde_json::from_str(raw.get())?;
-    let prev_events = parse_event_id_array(&map, "prev_events")?;
-    let prev_state_events = parse_event_id_array(&map, "prev_state_events")?;
-    Ok((prev_events, prev_state_events))
+/// The fields of a `make_join` / `make_leave` **template** a membership event
+/// is rebuilt from. Nothing else is read — a template is a protoevent, not a
+/// PDU, so the resident may omit `origin_server_ts`, `hashes`, `depth`, or carry
+/// fields we would reject on a real event (gomatrixserverlib emits exactly such
+/// a shape). The caller rebuilds the event around these; it must never echo
+/// any other template field.
+#[derive(Debug)]
+pub struct MembershipTemplate {
+    pub prev_events: Vec<OwnedEventId>,
+    pub prev_state_events: Vec<OwnedEventId>,
+    /// `content.join_authorised_via_users_server`, when it is a user id.
+    pub join_authoriser: Option<OwnedUserId>,
+}
+
+impl MembershipTemplate {
+    pub fn parse(raw: &RawValue) -> Result<Self, FormatError> {
+        let map: Map<String, Value> = serde_json::from_str(raw.get())?;
+        Ok(Self {
+            prev_events: parse_event_id_array(&map, "prev_events")?,
+            prev_state_events: parse_event_id_array(&map, "prev_state_events")?,
+            join_authoriser: map
+                .get("content")
+                .and_then(|c| c.get(crate::JOIN_AUTHORISER_FIELD))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok()),
+        })
+    }
 }
 
 fn required_string<'a>(

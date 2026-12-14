@@ -177,7 +177,7 @@ pub(crate) async fn handle<S: Store>(
     // stage / OOB stub) and the response copy the inviter persists and fans
     // out. No-op on a trusted network. Event id unchanged.
     let mut event = event;
-    co_sign_if_signed(&state, &mut event, &version)?;
+    co_sign_if_signed(&state, &mut event.raw, &version)?;
 
     // Keep the wire bytes for the response before either path moves `event`.
     let event_raw = event.raw.clone();
@@ -323,7 +323,7 @@ pub(crate) async fn federated_invite<S: Store>(
         // The invitee server refused (e.g. 403 from its own checks). Map 403 →
         // 403, anything else → 502; persist nothing either way. (The client has
         // already logged the peer's response body alongside this status.)
-        Err(FederationClientError::Status(code)) => {
+        Err(FederationClientError::Status(code, _)) => {
             warn!(dest = %target.server_name(), %room_id, status = code, "outbound invite: invitee server rejected the invite");
             let (status, errcode) = if code == StatusCode::FORBIDDEN.as_u16() {
                 (StatusCode::FORBIDDEN, "M_FORBIDDEN")

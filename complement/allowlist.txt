@@ -167,3 +167,20 @@ TestTxnIdempotency$
 # gomatrixserverlib, which cannot build MSC4242 events.
 TestKnocking$
 TestMSC4311StrippedStateClientAPI/parallel/knock_state
+
+# Restricted joins (2026-12-11): local and remote joins authorised through
+# membership of an allowed room, under `restricted` and `knock_restricted`,
+# confirmed by a Complement run. Not viable: the V11 variants and
+# TestRestrictedRoomsRemoteJoinFailOver list a creator in m.room.power_levels,
+# which room version 12 forbids (createRoom ignores `room_version`);
+# TestRestrictedRoomsRemoteJoinLocalUser expects rooms to default to
+# `invite: 50`. Version 12 ports of the last two are in-repo
+# (complement/tests/restricted_rooms_test.go). The spaces-summary tests need
+# /hierarchy.
+TestRestrictedRoomsLocalJoin$
+TestRestrictedRoomsRemoteJoin$
+TestRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevelsV12$
+TestRestrictedRoomsLocalJoinInMSC3787Room$
+TestRestrictedRoomsRemoteJoinInMSC3787Room$
+TestKnockRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevelsV12$
+TestKnockingInMSC3787Room$

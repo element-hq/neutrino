@@ -42,6 +42,7 @@ mod legacy_sync;
 mod membership;
 mod messages;
 mod read_state;
+mod restricted;
 mod room_event;
 mod sliding_sync;
 mod visibility;
@@ -1527,6 +1528,16 @@ pub(crate) fn set_member_displayname(content: &mut Value, name: &str) {
     }
 }
 
+/// Remove `join_authorised_via_users_server` from `m.room.member` content. Only
+/// a restricted join names an authoriser, and only the join handler judges
+/// one; a name copied or supplied into any other member event would need the
+/// named server's signature (rule 5.2).
+pub(crate) fn strip_join_authoriser(content: &mut Value) {
+    if let Some(obj) = content.as_object_mut() {
+        obj.remove(neutrino_event::JOIN_AUTHORISER_FIELD);
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct SetDisplayNameRequest {
     #[serde(default)]
@@ -1599,6 +1610,7 @@ async fn propagate_display_name<S: Store>(state: &AppState<S>, user: &OwnedUserI
             }
         };
         set_member_displayname(&mut content, name);
+        strip_join_authoriser(&mut content);
         if let Err(e) = registry
             .send_event(
                 &room_id,
@@ -1888,9 +1900,6 @@ enum CreateRoomError {
     /// `initial_state` content can cause this.
     #[error("auth rules rejected the initial {0} event")]
     Rejected(String),
-    /// An `initial_state` join rule neutrino does not implement.
-    #[error("unsupported join rule {0}")]
-    UnsupportedJoinRule(String),
 }
 
 impl CreateRoomError {
@@ -1909,7 +1918,7 @@ impl CreateRoomError {
             Self::InitialState(_) | Self::InvalidContent(_) => {
                 (StatusCode::BAD_REQUEST, "M_BAD_JSON")
             }
-            Self::InvalidState(_) | Self::Rejected(_) | Self::UnsupportedJoinRule(_) => {
+            Self::InvalidState(_) | Self::Rejected(_) => {
                 (StatusCode::BAD_REQUEST, "M_INVALID_ROOM_STATE")
             }
             Self::Build(_) | Self::Apply(_) | Self::NotApplied => {
@@ -1928,9 +1937,6 @@ const INITIAL_STATE_TYPES: [StateEventType; 5] = [
     StateEventType::RoomName,
     StateEventType::RoomTopic,
 ];
-
-/// Join rules of restricted rooms, which neutrino does not implement.
-const UNSUPPORTED_JOIN_RULES: [&str; 2] = ["restricted", "knock_restricted"];
 
 /// The content of each honoured `initial_state` entry of a createRoom body, by
 /// event type. A later entry of a type replaces an earlier one. Every type in
@@ -1957,12 +1963,6 @@ impl InitialState {
             let content = entry
                 .get_field::<Value>("content")?
                 .unwrap_or_else(|| json!({}));
-            if event_type == StateEventType::RoomJoinRules
-                && let Some(rule) = content.get("join_rule").and_then(Value::as_str)
-                && UNSUPPORTED_JOIN_RULES.contains(&rule)
-            {
-                return Err(CreateRoomError::UnsupportedJoinRule(rule.to_owned()));
-            }
             contents.insert(event_type, content);
         }
         Ok(Self(contents))
@@ -2428,10 +2428,13 @@ async fn send_via_actor<S: Store>(
     room_id: String,
     event_type: String,
     state_key: Option<String>,
-    content: Value,
+    mut content: Value,
     transaction_id: Option<String>,
 ) -> axum::response::Response {
     let registry = lock_app(state).room_registry.clone();
+    if event_type == "m.room.member" {
+        strip_join_authoriser(&mut content);
+    }
     let parsed_room_id: OwnedRoomId = match room_id.parse() {
         Ok(r) => r,
         Err(e) => {
@@ -3526,18 +3529,19 @@ mod tests {
     }
 
     #[test]
-    fn build_initial_events_refuses_a_restricted_join_rule() {
-        let err = initial_events_for(&json!({
+    fn build_initial_events_honours_a_restricted_join_rule() {
+        let join_rules = json!({
+            "join_rule": "restricted",
+            "allow": [{ "type": "m.room_membership", "room_id": "!allowed:127.0.0.1" }],
+        });
+        let initial = initial_events_for(&json!({
             "initial_state": [
-                { "type": "m.room.join_rules", "state_key": "", "content": { "join_rule": "restricted", "allow": [] } },
+                { "type": "m.room.join_rules", "state_key": "", "content": join_rules },
             ],
         }))
-        .expect_err("restricted join rule");
+        .expect("restricted join rule");
 
-        assert_eq!(
-            err.status(),
-            (StatusCode::BAD_REQUEST, "M_INVALID_ROOM_STATE")
-        );
+        assert_eq!(initial_content(&initial, "m.room.join_rules"), join_rules);
     }
 
     /// Every honoured type has an empty state key, so an entry naming another

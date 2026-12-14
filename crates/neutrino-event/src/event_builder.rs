@@ -31,7 +31,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value};
 
 use crate::validate::{SemanticVerdict, parse_event, semantic_verdict, validate_pdu};
-use crate::{Event, FormatError};
+use crate::{Event, FormatError, JOIN_AUTHORISER_FIELD};
 
 /// Builder for server-authored Matrix v12 PDUs.
 ///
@@ -516,7 +516,11 @@ impl UnverifiedWire {
     /// (signed deployments). Failure is Drop-class per the S-S receipt
     /// checks: a PDU failing the signature check never enters the system
     /// (unlike a content-hash mismatch, which [`from_wire`] already handled
-    /// by redaction).
+    /// by redaction). A member event's `join_authorised_via_users_server`
+    /// needs a valid signature by that user's server too (rule 5.2); failing
+    /// it is Drop-class for the same reason, since signatures are outside the
+    /// event id and a relay could strip one from a genuine join. A value that
+    /// names no user is part of the event id, so that event is rejected.
     pub async fn verify(
         self,
         resolver: &dyn crate::sign::KeyResolver,
@@ -525,7 +529,32 @@ impl UnverifiedWire {
         crate::sign::verify_event_signature(&self.obj, &origin, resolver, &self.version)
             .await
             .map_err(|e| FormatError::SignatureCheck(e.to_string()))?;
-        Ok(self.wire)
+        match self.join_authoriser() {
+            None => Ok(self.wire),
+            Some(None) => Ok(self.wire.reject(FormatError::JoinAuthoriserNotUserId)),
+            Some(Some(authoriser)) => {
+                crate::sign::verify_event_signature(
+                    &self.obj,
+                    authoriser.server_name().as_str(),
+                    resolver,
+                    &self.version,
+                )
+                .await
+                .map_err(|e| FormatError::AuthoriserSignature(e.to_string()))?;
+                Ok(self.wire)
+            }
+        }
+    }
+
+    /// The `join_authorised_via_users_server` of an `m.room.member`: `None`
+    /// when the key is absent, `Some(None)` when its value is not a user id.
+    fn join_authoriser(&self) -> Option<Option<ruma::OwnedUserId>> {
+        let event = self.event();
+        if event.event_type != "m.room.member" {
+            return None;
+        }
+        let value = event.content_value(JOIN_AUTHORISER_FIELD)?;
+        Some(value.as_str().and_then(|s| s.parse().ok()))
     }
 
     /// The classified event, for pre-admission inspection (logging, routing).
@@ -564,6 +593,18 @@ impl Wire {
     pub fn into_event(self) -> Event {
         match self {
             Wire::Valid(ev) | Wire::Rejected(ev, _) => ev,
+        }
+    }
+
+    /// Reject the event for `defect`. An already-rejected event keeps its
+    /// first defect.
+    fn reject(self, defect: FormatError) -> Self {
+        match self {
+            Wire::Valid(mut ev) => {
+                ev.rejected = true;
+                Wire::Rejected(ev, defect)
+            }
+            rejected @ Wire::Rejected(..) => rejected,
         }
     }
 
@@ -1679,13 +1720,19 @@ mod tests {
     /// sender-origin is the signer's server name and the wire round-trip can
     /// verify through the NodeIdKeyResolver.
     fn node_signer_and_user() -> (std::sync::Arc<crate::sign::EventSigner>, OwnedUserId) {
-        let signer = crate::sign::EventSigner::new(&[7u8; 32], "");
+        node_signer_and_user_from(7)
+    }
+
+    fn node_signer_and_user_from(
+        seed: u8,
+    ) -> (std::sync::Arc<crate::sign::EventSigner>, OwnedUserId) {
+        let signer = crate::sign::EventSigner::new(&[seed; 32], "");
         let name: String = signer
             .public_key()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let signer = std::sync::Arc::new(crate::sign::EventSigner::new(&[7u8; 32], name.clone()));
+        let signer = std::sync::Arc::new(crate::sign::EventSigner::new(&[seed; 32], name.clone()));
         let sender: OwnedUserId = format!("@n:{name}").parse().expect("valid user id");
         (signer, sender)
     }
@@ -1745,5 +1792,59 @@ mod tests {
             .await
             .expect_err("no signature must not admit");
         assert!(matches!(err, FormatError::SignatureCheck(_)), "{err}");
+    }
+    /// A signed join by a fresh node user naming `authoriser` in
+    /// `join_authorised_via_users_server`.
+    fn signed_join_authorised_by(authoriser: &str) -> Event {
+        let (signer, sender) = node_signer_and_user();
+        EventBuilder::new(
+            sender.clone(),
+            "m.room.member".to_owned(),
+            base_version().clone(),
+        )
+        .room_id(room("!r:d"))
+        .state_key(sender.to_string())
+        .content(json!({ "membership": "join", JOIN_AUTHORISER_FIELD: authoriser }))
+        .origin_server_ts(1)
+        .signer(Some(signer))
+        .build()
+        .expect("builds")
+    }
+
+    async fn admit_signed(event: &Event) -> Result<Wire, FormatError> {
+        from_wire(event.raw.clone(), Vec::new(), base_version())
+            .expect("from_wire")
+            .verify(&crate::sign::NodeIdKeyResolver)
+            .await
+    }
+
+    /// Rule 5.2: a join naming a user on another server needs that server's
+    /// signature, and is dropped without it.
+    #[tokio::test]
+    async fn join_authoriser_without_signature_is_dropped() {
+        let (_, authoriser) = node_signer_and_user_from(8);
+        let join = signed_join_authorised_by(authoriser.as_str());
+        let err = admit_signed(&join).await.expect_err("unsigned authoriser");
+        assert!(matches!(err, FormatError::AuthoriserSignature(_)), "{err}");
+        assert_eq!(semantic_verdict(&err), SemanticVerdict::Drop);
+    }
+
+    #[tokio::test]
+    async fn join_authoriser_co_signature_admits() {
+        let (authoriser_signer, authoriser) = node_signer_and_user_from(8);
+        let mut join = signed_join_authorised_by(authoriser.as_str());
+        authoriser_signer
+            .co_sign(&mut join, base_version())
+            .expect("co-signs");
+        assert!(matches!(admit_signed(&join).await, Ok(Wire::Valid(_))));
+    }
+
+    #[tokio::test]
+    async fn join_authoriser_that_is_not_a_user_id_is_rejected() {
+        let join = signed_join_authorised_by("unused");
+        assert!(matches!(
+            admit_signed(&join).await,
+            Ok(Wire::Rejected(_, FormatError::JoinAuthoriserNotUserId))
+        ));
     }
 }

@@ -23,13 +23,16 @@
 //! same join as a no-op and we simply rebuild and return the state again.
 
 use axum::{Json, extract::State, extract::rejection::JsonRejection, http::HeaderMap};
+use neutrino_event::JOIN_AUTHORISER_FIELD;
 use neutrino_store::{DagStore, EventStore};
-use ruma::{EventId, OwnedEventId};
+use ruma::{EventId, OwnedEventId, OwnedServerName, OwnedUserId};
 use serde::Serialize;
 use serde_json::value::RawValue as RawJsonValue;
 
+use crate::federation::make_join::authoriser;
 use crate::federation::{FedError, auth, co_sign_if_signed, map_apply_err};
 use crate::{AppState, Store, lock_app};
+use neutrino_room::join_authorisation::AuthoriserChoice;
 
 /// Recent timeline events to consider for the `send_join` response, before
 /// history-visibility filtering. The joiner backfills deeper history lazily via
@@ -82,6 +85,13 @@ pub(crate) async fn handle<S: Store>(
         neutrino_engine::room_version_for_wire(store.as_ref(), &state.policy().versions, &raw)
             .await?;
 
+    // Co-sign (signed deployments) before admission: a join naming one of our
+    // users as authoriser passes rule 5.2 only with our signature. The copy we
+    // persist + fan out AND the response copy the joiner keeps both carry the
+    // two signatures; a join refused below is discarded with ours on it.
+    let mut raw = raw;
+    co_sign_if_signed(&state, &mut raw, &version)?;
+
     // Parse + compute the event id from the reference hash. `auth_events`
     // start empty — apply_pdu is their sole authority. Resident membership
     // follows the *local* reject policy (refused, never persisted), so a
@@ -122,11 +132,25 @@ pub(crate) async fn handle<S: Store>(
         ));
     }
 
-    // Co-sign (signed deployments): add the resident signature beside the
-    // origin's, so the copy we persist + fan out AND the response copy the
-    // joiner keeps both carry the two signatures. No-op on a trusted network.
-    let mut event = event;
-    co_sign_if_signed(&state, &mut event, &version)?;
+    // A join naming an authoriser carries our signature (rule 5.2) as our
+    // promise that the user meets the join rule and the authoriser can invite,
+    // so the authoriser must be ours and the promise is re-judged here rather
+    // than trusted from make_join. A join that needs no authoriser (the user
+    // is already joined or invited, as on a re-sent send_join, or the room is
+    // not restricted) passes rule 5.3 regardless of the named user.
+    if let Some(named) = event.content_str(JOIN_AUTHORISER_FIELD) {
+        let our_server = OwnedServerName::try_from(our_name.as_str())
+            .map_err(|_| FedError::Internal("this server's name is not a valid server name"))?;
+        let named = named
+            .parse::<OwnedUserId>()
+            .ok()
+            .filter(|a| a.server_name() == our_server)
+            .ok_or(FedError::BadRequest(
+                "join is not authorised by a user on this server",
+            ))?;
+        let choice = AuthoriserChoice::Named(&named);
+        authoriser(&*store, &room_id, &event.sender, &our_server, choice).await?;
+    }
 
     // Keep the wire bytes for the response `event` field before the apply
     // consumes the parsed event.
