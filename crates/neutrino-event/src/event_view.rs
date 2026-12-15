@@ -12,6 +12,7 @@
 //! Federation paths must continue to ship `Event.raw` verbatim — federation
 //! peers verify the reference hash against those exact bytes.
 
+use ruma::UserId;
 use ruma::events::{
     AnyStrippedStateEvent, AnySyncStateEvent, AnySyncTimelineEvent, AnyTimelineEvent,
 };
@@ -54,6 +55,11 @@ enum IncludeRoomId {
 /// `serde_json::Map` back through `to_raw_value` is type-system-guaranteed
 /// infallible.
 fn enrich_for_client(ev: &Event, policy: IncludeRoomId) -> Box<RawValue> {
+    to_raw_value(&Value::Object(enriched_map(ev, policy)))
+        .expect("JSON object → RawValue is infallible")
+}
+
+fn enriched_map(ev: &Event, policy: IncludeRoomId) -> Map<String, Value> {
     let mut obj: Map<String, Value> = serde_json::from_str(ev.raw.get())
         .expect("Event.raw is a JSON object by parse_event invariant");
     obj.insert("event_id".into(), Value::String(ev.event_id.to_string()));
@@ -66,7 +72,48 @@ fn enrich_for_client(ev: &Event, policy: IncludeRoomId) -> Box<RawValue> {
             obj.remove("room_id");
         }
     }
-    to_raw_value(&Value::Object(obj)).expect("JSON object → RawValue is infallible")
+    obj
+}
+
+const UNSIGNED_FIELD: &str = "unsigned";
+const TRANSACTION_ID_FIELD: &str = "transaction_id";
+
+/// An event as delivered to `viewer`'s timeline. The event's sender alone
+/// sees its `unsigned.transaction_id`, taken from `Event.transaction_id`
+/// whatever the wire `unsigned` carries.
+pub struct ViewedEvent<'a> {
+    pub event: &'a Event,
+    pub viewer: &'a UserId,
+}
+
+impl ViewedEvent<'_> {
+    fn enrich(&self, policy: IncludeRoomId) -> Box<RawValue> {
+        let mut obj = enriched_map(self.event, policy);
+        if let Some(Value::Object(unsigned)) = obj.get_mut(UNSIGNED_FIELD) {
+            unsigned.remove(TRANSACTION_ID_FIELD);
+        }
+        if let Some(txn_id) = &self.event.transaction_id
+            && self.event.sender == self.viewer
+            && let Value::Object(unsigned) = obj
+                .entry(UNSIGNED_FIELD)
+                .or_insert_with(|| Value::Object(Map::new()))
+        {
+            unsigned.insert(TRANSACTION_ID_FIELD.into(), Value::String(txn_id.clone()));
+        }
+        to_raw_value(&Value::Object(obj)).expect("JSON object → RawValue is infallible")
+    }
+}
+
+impl From<ViewedEvent<'_>> for Raw<AnySyncTimelineEvent> {
+    fn from(viewed: ViewedEvent<'_>) -> Self {
+        Raw::from_json(viewed.enrich(IncludeRoomId::OnlyOnCreate))
+    }
+}
+
+impl From<ViewedEvent<'_>> for Raw<AnyTimelineEvent> {
+    fn from(viewed: ViewedEvent<'_>) -> Self {
+        Raw::from_json(viewed.enrich(IncludeRoomId::Always))
+    }
 }
 
 /// `/sync` `timeline.events` (v3) and v5 timeline. Both message and state
@@ -201,6 +248,7 @@ mod tests {
             prev_state_events: Vec::new(),
             rejected: false,
             soft_failed: false,
+            transaction_id: None,
             auth_events: Vec::new(),
             raw,
         }
@@ -408,6 +456,60 @@ mod tests {
         let v = parse_raw(&raw);
         assert_eq!(v["unsigned"]["age"].as_u64(), Some(17));
         assert_eq!(v["unsigned"]["transaction_id"].as_str(), Some("txn-42"));
+    }
+
+    #[test]
+    fn viewed_event_shows_transaction_id_to_its_sender_only() {
+        let create = create_event();
+        let mut msg = message_event(&create.room_id);
+        msg.transaction_id = Some("txn-1".to_owned());
+        let sender = msg.sender.clone();
+        let other = OwnedUserId::try_from("@bob:hs1").expect("user");
+
+        let seen = |viewer: &UserId| {
+            let raw: Raw<AnyTimelineEvent> = ViewedEvent {
+                event: &msg,
+                viewer,
+            }
+            .into();
+            parse_raw(&raw)
+        };
+        assert_eq!(seen(&sender)["unsigned"]["transaction_id"], json!("txn-1"));
+        assert!(seen(&other).get("unsigned").is_none());
+    }
+
+    #[test]
+    fn viewed_event_ignores_a_wire_transaction_id() {
+        let create = create_event();
+        let msg = build_event(
+            "m.room.message",
+            None,
+            "@alice:hs1",
+            json!({
+                "type": "m.room.message",
+                "sender": "@alice:hs1",
+                "room_id": create.room_id.as_str(),
+                "origin_server_ts": 1_001,
+                "content": {"msgtype": "m.text", "body": "hi"},
+                "unsigned": {"age": 17, "transaction_id": "forged"},
+                "prev_events": [],
+                "prev_state_events": [],
+            }),
+        );
+
+        for viewer in [
+            msg.sender.clone(),
+            OwnedUserId::try_from("@bob:hs1").expect("user"),
+        ] {
+            let raw: Raw<AnySyncTimelineEvent> = ViewedEvent {
+                event: &msg,
+                viewer: &viewer,
+            }
+            .into();
+            let v = parse_raw(&raw);
+            assert_eq!(v["unsigned"]["age"].as_u64(), Some(17));
+            assert!(v["unsigned"].get("transaction_id").is_none());
+        }
     }
 
     /// State-event delivery must preserve `unsigned` *and* `prev_content`

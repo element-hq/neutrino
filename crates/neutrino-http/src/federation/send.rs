@@ -110,11 +110,12 @@ pub(crate) struct ResponseBody {
 /// user we hold an out-of-band stub for. It cannot be applied — there is no
 /// room state here — so it is named under the stub's room version, admitted
 /// under the deployment policy, and, if it is the inviter rescinding its own
-/// invite, stored over the stub for sync to surface. `Ok(None)` = not such a
+/// invite or a resident rejecting a knock, stored over the stub for sync to
+/// surface. `Ok(None)` = not such a
 /// PDU (no stub for the target, another type/membership, or a sender the origin
 /// does not own) — stage it like any other. `Ok(Some(id))` = consumed, whether
-/// stored or dropped (malformed, not a rescission by the inviter, or not naming
-/// the stub it supersedes).
+/// stored or dropped (malformed, neither a rescission by the inviter nor a
+/// knock rejection, or not naming the stub it supersedes).
 pub(super) async fn apply_oob_membership(
     store: &(impl OobMembershipStore + neutrino_store::StateStore),
     policy: &EventPolicy,
@@ -181,13 +182,20 @@ pub(super) async fn apply_oob_membership(
     if event.sender.server_name() != origin || event.room_id != room_id {
         return Ok(None);
     }
-    // As synapse: with no room state we cannot tell who may kick or ban, so the
-    // only change accepted is the inviter rescinding its own invite.
-    if member.content.membership.as_deref() != Some("leave")
-        || stub.membership != Membership::Invite
-        || event.sender != stub.event.sender
-    {
-        warn!(event_id = %event.event_id, stub = %stub.event.event_id, "/send: dropping out-of-band membership that is not the inviter rescinding its invite");
+    // With no room state we cannot tell who may kick or ban. As synapse, an
+    // invite is only replaced by the inviter rescinding it. A knock is replaced
+    // by any resident's rejection (leave) or ban: the knock was sent to the
+    // resident, and the `prev_state_events` check below ties the update to it.
+    let accepted = match stub.membership {
+        Membership::Invite => {
+            member.content.membership.as_deref() == Some("leave")
+                && event.sender == stub.event.sender
+        }
+        Membership::Knock => true,
+        Membership::Join | Membership::Leave | Membership::Ban => false,
+    };
+    if !accepted {
+        warn!(event_id = %event.event_id, stub = %stub.event.event_id, "/send: dropping out-of-band membership that is not the inviter rescinding its invite or a rejected knock");
         return Ok(Some(event.event_id));
     }
     // MSC4242 out-of-band events: the update MUST name the membership it

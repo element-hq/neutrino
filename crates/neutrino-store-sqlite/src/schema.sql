@@ -81,10 +81,22 @@ CREATE TABLE events (
     -- "accepted, not soft-failed" case. See `Event.soft_failed` in
     -- `neutrino-event`.
     soft_failed       INTEGER NOT NULL DEFAULT 0
-        CHECK (soft_failed IN (0, 1))
+        CHECK (soft_failed IN (0, 1)),
+    -- The client transaction id of an event built for a local client's
+    -- `PUT /send`; NULL for every other event. See `Event.transaction_id`
+    -- in `neutrino-event`.
+    txn_id            TEXT
 ) STRICT;
 
 CREATE INDEX ix_events_room_stream ON events(room_id, stream_pos);
+
+-- A transaction id names one event per sender, room and event type (the
+-- `PUT /send` path): a retried request resolves to the event the first
+-- attempt persisted.
+-- Keyed by sender rather than device: every session `/login` creates for a
+-- user reports the same device id.
+CREATE UNIQUE INDEX ix_events_txn
+    ON events(room_id, sender, event_type, txn_id) WHERE txn_id IS NOT NULL;
 
 -- Supporting UNIQUE index for the composite FK on `current_state` below.
 -- `event_id` alone is already UNIQUE, so any superset of columns including
@@ -392,8 +404,9 @@ CREATE INDEX ix_staged_events_fetched_for ON staged_events(room_id, fetched_for)
 -- oob_memberships — OobMembershipStore
 -- Out-of-band memberships: the latest `m.room.member` event a peer handed us
 -- for a local user in a room this server is not in — the invite that arrived
--- via `PUT /_matrix/federation/v2/invite`, or the leave / ban that ended it
--- (our own rejection, or the inviter's rescission via `/send`). None of these
+-- via `PUT /_matrix/federation/v2/invite`, the knock a resident accepted via
+-- `send_knock`, or the leave / ban that ended it (our own rejection, or the
+-- inviter's rescission via `/send`). None of these
 -- can go through `RoomCore::apply_pdu` — there is no state DAG here to auth
 -- them against — so they live outside `events` / `current_state`, invisible
 -- to every state-res / timeline read path, and surface only via the sync
@@ -414,7 +427,7 @@ CREATE TABLE oob_memberships (
     room_id      TEXT NOT NULL,
     state_key    TEXT NOT NULL,
     event_id     TEXT NOT NULL,
-    membership   TEXT NOT NULL CHECK (membership IN ('invite', 'leave', 'ban')),
+    membership   TEXT NOT NULL CHECK (membership IN ('invite', 'knock', 'leave', 'ban')),
     room_version TEXT NOT NULL CHECK (room_version <> ''),
     json         TEXT NOT NULL,
     -- The `events.stream_pos` high-water mark at the moment this row was

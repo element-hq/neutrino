@@ -7,7 +7,10 @@
 //! - The `filter` query param is **accepted but ignored**: event filtering and
 //!   `lazy_load_members` are unimplemented, so the optional `state` field is never
 //!   emitted.
-//! - No history-visibility filtering: a joined user receives the full timeline chunk.
+//!
+//! Events the user may not see under the room's history visibility are dropped
+//! from `chunk` after the page is read, so a page can hold fewer than `limit`
+//! events while `end` still points further back.
 //!
 //! A backward (`dir=b`) page that underflows `limit` triggers ONE federation
 //! backfill round (see `backfill_and_reread`) when the room has backward
@@ -26,10 +29,13 @@ use ruma::events::AnyTimelineEvent;
 use ruma::serde::Raw;
 use serde_json::{Map, Value, json};
 
+use neutrino_event::event_view::ViewedEvent;
+use neutrino_room::visibility::Viewer;
 use neutrino_store::{Direction, PaginationToken};
 
 use crate::federation::client::FederationClient;
 use crate::membership::current_membership;
+use crate::visibility::VisibleEvents;
 use crate::{AppState, AuthUser, Store, error_response, lock_app};
 
 /// Parse `dir`. Absent → Forward (Synapse default; the spec marks it required,
@@ -97,11 +103,17 @@ fn parse_limit(params: &HashMap<String, String>) -> Result<usize, axum::response
 /// otherwise returns the original `(events, next)` unchanged. Uses the shared
 /// `App`-owned [`FederationClient`] so each back-page reuses its connection pool.
 ///
+/// A round that persisted events may have stopped short of the room's start,
+/// so a re-read page that reaches the local start still carries a token past
+/// its oldest event while backward extremities remain: the client's next page
+/// runs the next round. A page bounded by `to`, a round that persists nothing,
+/// and a room with no backward extremities end the pagination.
+///
 /// `Err` carries a built error `Response` for a re-read storage fault, mirroring
 /// the first `room_messages` read's mapping.
 #[allow(clippy::result_large_err)] // see `parse_dir`
 async fn backfill_and_reread(
-    store: &impl neutrino_store::StorageBackend,
+    store: &impl crate::Store,
     own_server: &str,
     client: &FederationClient,
     policy: &neutrino_event::EventPolicy,
@@ -126,20 +138,38 @@ async fn backfill_and_reread(
         limit as u32,
     )
     .await;
-    if n > 0 {
-        store
-            .room_messages(rid, from, to, dir, limit)
-            .await
-            .map_err(|e| {
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "M_UNKNOWN",
-                    &e.to_string(),
-                )
-            })
-    } else {
-        Ok(original)
+    if n == 0 {
+        return Ok(original);
     }
+    let storage_fault = |e: neutrino_store::StorageError| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "M_UNKNOWN",
+            &e.to_string(),
+        )
+    };
+    let open_ended = to.is_none();
+    let (events, next) = store
+        .room_messages(rid, from, to, dir, limit)
+        .await
+        .map_err(storage_fault)?;
+    let Some(oldest) = events.last().filter(|_| next.is_none() && open_ended) else {
+        return Ok((events, next));
+    };
+    if store
+        .backward_extremities(rid)
+        .await
+        .map_err(storage_fault)?
+        .is_empty()
+    {
+        return Ok((events, None));
+    }
+    let next = store
+        .event_stream_pos(rid, &oldest.event_id)
+        .await
+        .map_err(storage_fault)?
+        .map(|pos| PaginationToken(pos.signed() - 1));
+    Ok((events, next))
 }
 
 /// # `GET /_matrix/client/v3/rooms/{roomId}/messages`
@@ -273,10 +303,33 @@ pub(crate) async fn get_messages<S: Store>(
         _ => (events, next),
     };
 
+    let viewer = Viewer::User {
+        id: user.clone(),
+        peeking: false,
+    };
+    let events = match store.visible_to(viewer, events).await {
+        Ok(events) => events,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                &e.to_string(),
+            );
+        }
+    };
+
     // Order is exactly as room_messages returns it: `b` newest-first,
     // `f` oldest-first. No reversal (unlike sliding-sync).
-    let chunk: Vec<Raw<AnyTimelineEvent>> =
-        events.iter().map(Raw::<AnyTimelineEvent>::from).collect();
+    let chunk: Vec<Raw<AnyTimelineEvent>> = events
+        .iter()
+        .map(|event| {
+            ViewedEvent {
+                event,
+                viewer: &user,
+            }
+            .into()
+        })
+        .collect();
 
     let mut body: Map<String, Value> = Map::new();
     body.insert("chunk".to_string(), json!(chunk));

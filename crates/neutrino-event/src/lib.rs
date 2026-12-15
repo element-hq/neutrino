@@ -39,6 +39,10 @@ pub use validate::{FormatError, SemanticVerdict, semantic_verdict};
 /// `RoomVersionId::Custom("org.matrix.msc4242.12")`.
 pub const ROOM_VERSION_ID: &str = "org.matrix.msc4242.12";
 
+/// The `m.room.member` content key naming the user whose server authorised a
+/// restricted join.
+pub const JOIN_AUTHORISER_FIELD: &str = "join_authorised_via_users_server";
+
 /// Milliseconds since the Unix epoch, for the federation transaction
 /// `origin_server_ts`. Saturates to 0 on a pre-epoch clock — never panics (no
 /// `unwrap` on `SystemTime`). Shared by the inbound `backfill` response, the

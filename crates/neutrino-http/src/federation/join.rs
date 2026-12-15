@@ -36,6 +36,7 @@ use axum::{
 };
 use neutrino_event::EventPolicy;
 use neutrino_store::{EventStore, Membership, RoomStore, StagingStore, StateStore, StreamPos};
+use ruma::events::room::member::{MembershipState, RoomMemberEventContent};
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
 };
@@ -67,8 +68,17 @@ pub(crate) async fn federated_join<S: Store>(
     user: OwnedUserId,
     room_id: &RoomId,
     candidates: &[OwnedServerName],
+    reason: Option<&str>,
 ) -> Response {
-    federated_join_with(state, user, room_id, candidates, JOIN_INGEST_TIMEOUT).await
+    federated_join_with(
+        state,
+        user,
+        room_id,
+        candidates,
+        reason,
+        JOIN_INGEST_TIMEOUT,
+    )
+    .await
 }
 
 /// As [`federated_join`], with the ingest-wait timeout injectable so a test can
@@ -76,13 +86,14 @@ pub(crate) async fn federated_join<S: Store>(
 ///
 /// The handshake runs in a detached task registered in `App::joins`; this
 /// function only spawns-or-attaches and awaits the outcome. A retried `/join`
-/// therefore re-uses the running dance (its `candidates`/`timeout` are the
-/// spawning call's), and an aborted request never aborts the transfer.
+/// therefore re-uses the running dance (its `candidates`/`reason`/`timeout`
+/// are the spawning call's), and an aborted request never aborts the transfer.
 pub(crate) async fn federated_join_with<S: Store>(
     state: &AppState<S>,
     user: OwnedUserId,
     room_id: &RoomId,
     candidates: &[OwnedServerName],
+    reason: Option<&str>,
     timeout: Duration,
 ) -> Response {
     let key = (room_id.to_owned(), user);
@@ -95,9 +106,17 @@ pub(crate) async fn federated_join_with<S: Store>(
                 app.joins.insert(key.clone(), rx.clone());
                 let state = state.clone();
                 let candidates = candidates.to_vec();
+                let reason = reason.map(str::to_owned);
                 tokio::spawn(async move {
-                    let outcome =
-                        run_join_dance(&state, key.1.clone(), &key.0, &candidates, timeout).await;
+                    let outcome = run_join_dance(
+                        &state,
+                        key.1.clone(),
+                        &key.0,
+                        &candidates,
+                        reason.as_deref(),
+                        timeout,
+                    )
+                    .await;
                     // Deregister before publishing: a /join arriving after the
                     // publish must start a fresh dance, not adopt a stale
                     // outcome. Waiters hold their receivers already.
@@ -140,6 +159,7 @@ async fn run_join_dance<S: Store>(
     user: OwnedUserId,
     room_id: &RoomId,
     candidates: &[OwnedServerName],
+    reason: Option<&str>,
     timeout: Duration,
 ) -> JoinOutcome {
     let (store, worker_poke, policy, client) = {
@@ -169,6 +189,7 @@ async fn run_join_dance<S: Store>(
             room_id,
             &user,
             &display_name,
+            reason,
         )
         .await
         {
@@ -179,7 +200,7 @@ async fn run_join_dance<S: Store>(
                 // The join is grounded — drop any out-of-band invite stub
                 // that sourced this join. A lingering stub would make a
                 // later `/leave` route through the OOB-invite *decline*
-                // path (`federation::leave::reject_invite`), which leaves
+                // path (`federation::leave::leave_out_of_band`), which leaves
                 // for the inviting server but never updates our own room
                 // state — so the leaver stays `join` in its own view while
                 // peers see `leave`. Best-effort: a stale stub is otherwise
@@ -192,12 +213,11 @@ async fn run_join_dance<S: Store>(
             }
             Err(f) => {
                 warn!(%dest, error = %f.reason, "federated join via candidate failed");
-                // A 403 is an authoritative auth refusal — once any candidate
-                // returns it, keep it rather than let a later unreachable
-                // candidate downgrade the client's error back to 502.
+                // Keep the most authoritative failure, so a later unreachable
+                // candidate cannot downgrade the client's error back to 502.
                 if terminal
                     .as_ref()
-                    .is_none_or(|t| t.status != StatusCode::FORBIDDEN)
+                    .is_none_or(|t| f.authority() >= t.authority())
                 {
                     terminal = Some(f);
                 }
@@ -228,57 +248,17 @@ pub(crate) async fn federated_join_if_remote<S: Store>(
     user: &UserId,
     room_id: &RoomId,
     hints: &[OwnedServerName],
+    reason: Option<&str>,
 ) -> Option<Response> {
     let (store, own_server) = {
         let app = lock_app(state);
         (app.store.clone(), app.config.server_name.clone())
     };
-
-    let mut candidates: Vec<OwnedServerName> = hints.to_vec();
-
-    // Decide local vs remote join, and source resident candidates:
-    //   * Not hosted                     → ordinary remote join (candidates from
-    //     the `via` hints + any OOB-invite inviter, below).
-    //   * Hosted, ≥1 joined LOCAL member  → our copy is live (we still receive
-    //     the room's events) → local join path, return None.
-    //   * Hosted, 0 joined local members  → our copy is STALE: federation stops
-    //     delivering to a server once its last member leaves, so a re-join must
-    //     go through the remote `send_join` handshake (which transfers the
-    //     resident's current state DAG and re-syncs us) rather than the local
-    //     path, which would build on our stale heads and never reconcile. The
-    //     candidates are the other servers we last knew to be joined.
-    match store.room_exists(room_id).await {
-        Ok(false) => {} // not hosted: ordinary remote join
-        Ok(true) => match store.joined_members(room_id).await {
-            Ok(members) => {
-                let mut have_local_member = false;
-                for uid in members.keys() {
-                    if uid.server_name().as_str() == own_server.as_str() {
-                        have_local_member = true;
-                    } else {
-                        let srv = uid.server_name().to_owned();
-                        if !candidates.contains(&srv) {
-                            candidates.push(srv);
-                        }
-                    }
-                }
-                // A live local member means our view is current — local join.
-                if have_local_member {
-                    return None;
-                }
-            }
-            Err(e) => {
-                return Some(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "M_UNKNOWN",
-                    &e.to_string(),
-                ));
-            }
-        },
-        // A storage fault checking existence falls through to the local path
-        // (which surfaces it as a 500).
-        Err(_) => return None,
-    }
+    let mut candidates = match resident_candidates(state, room_id, hints).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return None,
+        Err(resp) => return Some(resp),
+    };
 
     // A pending OOB invite supplies the inviter's server as a fallback candidate
     // (the client cannot supply a `via` for a v12 room id). A storage fault is a
@@ -286,7 +266,7 @@ pub(crate) async fn federated_join_if_remote<S: Store>(
     match store.get_oob_membership(room_id, user).await {
         Ok(Some(oob)) if oob.membership == Membership::Invite => {
             let inviter = oob.event.sender.server_name().to_owned();
-            if !candidates.contains(&inviter) {
+            if !candidates.contains(&inviter) && inviter.as_str() != own_server {
                 candidates.push(inviter);
             }
         }
@@ -300,25 +280,96 @@ pub(crate) async fn federated_join_if_remote<S: Store>(
         }
     }
 
-    // Never target ourselves — a stale member list (or a stray hint) could name
-    // our own server, and a self-directed make_join would be nonsensical.
-    candidates.retain(|c| c.as_str() != own_server.as_str());
     if candidates.is_empty() {
         return None;
     }
-    Some(federated_join(state, user.to_owned(), room_id, &candidates).await)
+    Some(federated_join(state, user.to_owned(), room_id, &candidates, reason).await)
+}
+
+/// The resident servers a membership handshake for `room_id` may go through:
+/// `hints` (explicit `?via=`), plus, for a room we hold a stale copy of, the
+/// other servers we last knew to be joined. Never our own server.
+///
+/// Returns:
+///   - `Ok(None)` when our copy of the room is live — a local member is
+///     joined, so the change goes through the local path — or a storage fault
+///     checking existence (which the local path surfaces as a 500);
+///   - `Ok(Some(_))` otherwise (possibly empty), and
+///   - `Err(_)` with a ready 500 on a storage fault reading members.
+///
+/// Our copy is stale when no local member is joined: federation stops
+/// delivering to a server once its last member leaves, so a re-join must go
+/// through the remote handshake (which re-syncs us) rather than the local
+/// path, which would build on our stale heads and never reconcile.
+pub(crate) async fn resident_candidates<S: Store>(
+    state: &AppState<S>,
+    room_id: &RoomId,
+    hints: &[OwnedServerName],
+) -> Result<Option<Vec<OwnedServerName>>, Response> {
+    let (store, own_server) = {
+        let app = lock_app(state);
+        (app.store.clone(), app.config.server_name.clone())
+    };
+    let mut candidates: Vec<OwnedServerName> = hints.to_vec();
+    match store.room_exists(room_id).await {
+        Ok(false) => {}
+        Ok(true) => match store.joined_members(room_id).await {
+            Ok(members) => {
+                let mut have_local_member = false;
+                for uid in members.keys() {
+                    if uid.server_name().as_str() == own_server.as_str() {
+                        have_local_member = true;
+                    } else {
+                        let srv = uid.server_name().to_owned();
+                        if !candidates.contains(&srv) {
+                            candidates.push(srv);
+                        }
+                    }
+                }
+                if have_local_member {
+                    return Ok(None);
+                }
+            }
+            Err(e) => {
+                return Err(error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "M_UNKNOWN",
+                    &e.to_string(),
+                ));
+            }
+        },
+        Err(_) => return Ok(None),
+    }
+    // A stale member list (or a stray hint) could name our own server, and a
+    // self-directed handshake would be nonsensical.
+    candidates.retain(|c| c.as_str() != own_server.as_str());
+    Ok(Some(candidates))
 }
 
 /// Why a join dance failed, plus how to surface it to the CSAPI client.
 /// A remote `403` is an authoritative auth refusal (invite-only / banned) and
-/// maps to the spec's `403 M_FORBIDDEN`; every other failure (transport, 5xx,
-/// version mismatch, ingest) is a gateway failure → `502 M_UNKNOWN`. `Clone`
-/// so one dance's outcome can fan out to every attached waiter.
+/// maps to the spec's `403 M_FORBIDDEN`; a restricted join the resident cannot
+/// authorise or grant passes through as its `400`; every other failure
+/// (transport, 5xx, version mismatch, ingest) is a gateway failure →
+/// `502 M_UNKNOWN`. `Clone` so one dance's outcome can fan out to every
+/// attached waiter.
 #[derive(Clone)]
 pub(crate) struct JoinFailure {
     reason: String,
     status: StatusCode,
     errcode: &'static str,
+}
+
+impl JoinFailure {
+    /// How authoritative this failure is, compared across candidates: an
+    /// auth refusal over a restricted-join refusal over a gateway failure.
+    fn authority(&self) -> u8 {
+        match self.status {
+            StatusCode::FORBIDDEN => 2,
+            StatusCode::BAD_REQUEST => 1,
+            _ => 0,
+        }
+    }
 }
 
 /// A [`JoinFailure`] with an arbitrary status/errcode.
@@ -336,15 +387,29 @@ fn gateway(reason: impl Into<String>) -> JoinFailure {
 }
 
 /// Map a `make_join`/`send_join` client error into a [`JoinFailure`], promoting
-/// a remote `403` into a client-visible `403 M_FORBIDDEN`; everything else is a
-/// gateway failure tagged with `reason`.
+/// a remote `403` into a client-visible `403 M_FORBIDDEN` and passing a
+/// restricted-join `400` through; everything else is a gateway failure tagged
+/// with `reason`.
 fn from_client_err(e: FederationClientError, reason: &'static str) -> JoinFailure {
     match e {
-        FederationClientError::Status(403) => failure(
+        FederationClientError::Status(403, _) => failure(
             StatusCode::FORBIDDEN,
             "M_FORBIDDEN",
             "resident refused the join",
         ),
+        FederationClientError::Status(400, Some(errcode)) => match errcode.as_str() {
+            "M_UNABLE_TO_AUTHORISE_JOIN" => failure(
+                StatusCode::BAD_REQUEST,
+                "M_UNABLE_TO_AUTHORISE_JOIN",
+                "resident cannot judge the join rule",
+            ),
+            "M_UNABLE_TO_GRANT_JOIN" => failure(
+                StatusCode::BAD_REQUEST,
+                "M_UNABLE_TO_GRANT_JOIN",
+                "resident has no member who can authorise the join",
+            ),
+            _ => gateway(reason),
+        },
         _ => gateway(reason),
     }
 }
@@ -362,6 +427,7 @@ async fn try_join_via(
     room_id: &RoomId,
     user: &UserId,
     display_name: &str,
+    reason: Option<&str>,
 ) -> Result<OwnedEventId, JoinFailure> {
     // Offer every version we understand; the resident answers with the room's.
     let offered: Vec<&str> = policy.versions.ids().collect();
@@ -378,16 +444,21 @@ async fn try_join_via(
         .cloned()
         .ok_or_else(|| gateway("resident room version is unsupported"))?;
 
-    let join = crate::federation::complete_membership_template(
-        policy,
-        &version,
-        &template.event,
-        room_id,
-        user,
-        "join",
-        display_name,
+    let incomplete = || gateway("could not complete the join template");
+    let template = crate::federation::parse_membership_template(&template.event, room_id, user)
+        .ok_or_else(incomplete)?;
+    let mut content = RoomMemberEventContent::new(MembershipState::Join);
+    content.displayname = Some(display_name.to_owned());
+    content.reason = reason.map(str::to_owned);
+    // The resident can sign for no other server's authorisation (rule 5.2).
+    content.join_authorized_via_users_server = template
+        .join_authoriser
+        .clone()
+        .filter(|authoriser| authoriser.server_name() == dest);
+    let join = crate::federation::complete_template_with_content(
+        policy, &version, &template, room_id, user, content,
     )
-    .ok_or_else(|| gateway("could not complete the join template"))?;
+    .ok_or_else(incomplete)?;
     let join_id = join.event_id.clone();
 
     let resp = client

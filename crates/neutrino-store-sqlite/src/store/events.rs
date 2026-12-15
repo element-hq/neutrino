@@ -7,7 +7,7 @@ use deadpool_sqlite::rusqlite::{OptionalExtension, Transaction, params, params_f
 use neutrino_room::StateMap;
 use neutrino_room::state_res::{self, StateBeforeCache};
 use neutrino_store::{Direction, Event, EventStore, PaginationToken, StorageError, StreamPos};
-use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, ServerName};
+use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, ServerName, UserId};
 use tokio::sync::watch;
 
 use crate::{
@@ -406,6 +406,57 @@ impl EventStore for SqliteStore {
         .await
     }
 
+    async fn event_for_transaction(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        event_type: &str,
+        txn_id: &str,
+    ) -> Result<Option<Event>, StorageError> {
+        let room_id = room_id.to_owned();
+        let sender = sender.to_owned();
+        let event_type = event_type.to_owned();
+        let txn_id = txn_id.to_owned();
+        self.run_read(move |conn| -> Result<Option<Event>, Error> {
+            let row = conn
+                .query_row(
+                    &format!(
+                        "SELECT {EVENT_COLUMNS} FROM events \
+                         WHERE room_id = ? AND sender = ? AND event_type = ? AND txn_id = ?"
+                    ),
+                    params![room_id.as_str(), sender.as_str(), event_type, txn_id],
+                    |row| Ok(EventRow::try_from(row)),
+                )
+                .optional()?;
+            Ok(row.transpose()?.map(EventRow::into_event))
+        })
+        .await
+    }
+
+    async fn client_event(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+    ) -> Result<Option<Event>, StorageError> {
+        let room_id = room_id.to_owned();
+        let event_id = event_id.to_owned();
+        let soft_filter = self.soft_failed_filter();
+        self.run_read(move |conn| -> Result<Option<Event>, Error> {
+            let row = conn
+                .query_row(
+                    &format!(
+                        "SELECT {EVENT_COLUMNS} FROM events \
+                         WHERE room_id = ? AND event_id = ? AND rejected = 0{soft_filter}"
+                    ),
+                    params![room_id.as_str(), event_id.as_str()],
+                    |row| Ok(EventRow::try_from(row)),
+                )
+                .optional()?;
+            Ok(row.transpose()?.map(EventRow::into_event))
+        })
+        .await
+    }
+
     fn subscribe(&self) -> watch::Receiver<StreamPos> {
         SqliteStore::subscribe(self)
     }
@@ -659,7 +710,7 @@ mod tests {
     use crate::SqliteStore;
     use crate::error::Error;
     use crate::tests::{
-        ALICE_ROOM_ID, ALICE_USER_ID, BOB_ROOM_ID, create_event, make_event,
+        ALICE_ROOM_ID, ALICE_USER_ID, BOB_ROOM_ID, BOB_USER_ID, create_event, make_event,
         make_event_with_raw_json, message, message_with_ts, name_event, setup_room, store,
     };
 
@@ -830,6 +881,93 @@ mod tests {
         let got = s.get_events(&[&msg_id]).await.unwrap();
         assert_eq!(got.len(), 1);
         assert!(got[0].soft_failed);
+    }
+
+    #[tokio::test]
+    async fn event_for_transaction_finds_the_sender_room_and_types_event() {
+        let s = store_with_room().await;
+        setup_room(&s, *BOB_ROOM_ID, *ALICE_USER_ID).await;
+        let mut msg = message(*ALICE_ROOM_ID, *ALICE_USER_ID, "hi");
+        msg.transaction_id = Some("txn-1".to_owned());
+        let msg_id = msg.event_id.clone();
+        let fe: BTreeSet<OwnedEventId> = [msg_id.clone()].into_iter().collect();
+
+        s.persist_resolved_event(&msg, &fe, &fe, &BTreeMap::new(), &[], &[])
+            .await
+            .unwrap();
+
+        let lookup = |room, user, event_type, txn_id| {
+            s.event_for_transaction(room, user, event_type, txn_id)
+        };
+        let found = lookup(*ALICE_ROOM_ID, *ALICE_USER_ID, "m.room.message", "txn-1")
+            .await
+            .unwrap()
+            .expect("event for txn-1");
+        assert_eq!(found.event_id, msg_id);
+        assert_eq!(found.transaction_id.as_deref(), Some("txn-1"));
+        for (room, user, event_type, txn_id) in [
+            (*ALICE_ROOM_ID, *ALICE_USER_ID, "m.room.message", "txn-2"),
+            (*ALICE_ROOM_ID, *BOB_USER_ID, "m.room.message", "txn-1"),
+            (*ALICE_ROOM_ID, *ALICE_USER_ID, "m.reaction", "txn-1"),
+            (*BOB_ROOM_ID, *ALICE_USER_ID, "m.room.message", "txn-1"),
+        ] {
+            assert!(
+                lookup(room, user, event_type, txn_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transaction_id_names_one_event_per_sender_room_and_type() {
+        let s = store_with_room().await;
+        let mut first = message(*ALICE_ROOM_ID, *ALICE_USER_ID, "first");
+        first.transaction_id = Some("txn-1".to_owned());
+        let mut second = message_with_ts(*ALICE_ROOM_ID, *ALICE_USER_ID, "second", 1);
+        second.transaction_id = Some("txn-1".to_owned());
+        let fe: BTreeSet<OwnedEventId> = [first.event_id.clone()].into_iter().collect();
+
+        s.persist_resolved_event(&first, &fe, &fe, &BTreeMap::new(), &[], &[])
+            .await
+            .unwrap();
+        let fe: BTreeSet<OwnedEventId> = [second.event_id.clone()].into_iter().collect();
+        let err = s
+            .persist_resolved_event(&second, &fe, &fe, &BTreeMap::new(), &[], &[])
+            .await
+            .expect_err("a second event under txn-1");
+        assert!(err.to_string().contains("txn_id"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn client_event_withholds_rejected_events_and_other_rooms() {
+        let s = store_with_room().await;
+        setup_room(&s, *BOB_ROOM_ID, *ALICE_USER_ID).await;
+        let accepted = message(*ALICE_ROOM_ID, *ALICE_USER_ID, "accepted");
+        let mut rejected = message_with_ts(*ALICE_ROOM_ID, *ALICE_USER_ID, "rejected", 1);
+        rejected.rejected = true;
+        for event in [&accepted, &rejected] {
+            s.persist_event(event, &[]).await.unwrap();
+        }
+
+        let found = s
+            .client_event(*ALICE_ROOM_ID, &accepted.event_id)
+            .await
+            .unwrap();
+        assert_eq!(found.map(|e| e.event_id), Some(accepted.event_id.clone()));
+        assert!(
+            s.client_event(*ALICE_ROOM_ID, &rejected.event_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.client_event(*BOB_ROOM_ID, &accepted.event_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     // The client-side soft-fail filter is parameterised: hidden from

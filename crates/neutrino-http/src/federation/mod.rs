@@ -13,9 +13,13 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use neutrino_room::visibility::{Side, Viewer};
 use neutrino_store::StorageError;
+use ruma::events::room::member::RoomMemberEventContent;
 use serde_json::json;
 use thiserror::Error;
+
+use crate::visibility::VisibleEvents;
 
 pub(crate) mod auth;
 pub(crate) mod backfill;
@@ -25,11 +29,14 @@ pub(crate) mod get_missing_events;
 pub(crate) mod invite;
 pub(crate) mod join;
 pub mod keys;
+pub(crate) mod knock;
 pub(crate) mod leave;
 pub(crate) mod make_join;
+pub(crate) mod make_knock;
 pub(crate) mod make_leave;
 pub(crate) mod send;
 pub(crate) mod send_join;
+pub(crate) mod send_knock;
 pub(crate) mod send_leave;
 
 #[cfg(test)]
@@ -68,6 +75,14 @@ pub(crate) enum FedError {
     /// shape for this error), so the caller learns what to offer.
     #[error("incompatible room version (supported: {0})")]
     IncompatibleRoomVersion(String),
+    /// 400 `M_UNABLE_TO_AUTHORISE_JOIN` — a restricted join that this server
+    /// cannot judge, being in none of the rooms the join rule allows.
+    #[error("unable to authorise join")]
+    UnableToAuthoriseJoin,
+    /// 400 `M_UNABLE_TO_GRANT_JOIN` — a restricted join the user qualifies
+    /// for, but none of this server's members can invite.
+    #[error("unable to grant join")]
+    UnableToGrantJoin,
     /// Fixed message — `"room not found"` is returned verbatim in the
     /// response body's `error` field.
     #[error("room not found")]
@@ -101,6 +116,16 @@ impl From<neutrino_engine::VersionError> for FedError {
     }
 }
 
+impl From<crate::restricted::JoinVerdictError> for FedError {
+    fn from(e: crate::restricted::JoinVerdictError) -> Self {
+        use crate::restricted::JoinVerdictError;
+        match e {
+            JoinVerdictError::Storage(e) => FedError::Storage(e),
+            JoinVerdictError::State(_) => FedError::Internal("room state is unusable"),
+        }
+    }
+}
+
 impl IntoResponse for FedError {
     fn into_response(self) -> Response {
         // `M_INCOMPATIBLE_ROOM_VERSION` carries an extra `room_version` field
@@ -125,6 +150,16 @@ impl IntoResponse for FedError {
                 (StatusCode::UNAUTHORIZED, "M_UNAUTHORIZED", (*m).to_string())
             }
             FedError::Forbidden(m) => (StatusCode::FORBIDDEN, "M_FORBIDDEN", (*m).to_string()),
+            FedError::UnableToAuthoriseJoin => (
+                StatusCode::BAD_REQUEST,
+                "M_UNABLE_TO_AUTHORISE_JOIN",
+                "this server is in none of the rooms the join rule allows".to_string(),
+            ),
+            FedError::UnableToGrantJoin => (
+                StatusCode::BAD_REQUEST,
+                "M_UNABLE_TO_GRANT_JOIN",
+                "no user on this server can authorise the join".to_string(),
+            ),
             FedError::RoomNotFound => (
                 StatusCode::NOT_FOUND,
                 "M_NOT_FOUND",
@@ -148,16 +183,25 @@ impl IntoResponse for FedError {
 }
 
 /// Walk `prev_events` back from `heads` (seeds included, newest-first, capped at
-/// `limit`) and return the events' wire bytes verbatim. Shared by `/backfill`
-/// and `send_join`'s `timeline` (both want "recent PDUs as raw bytes").
+/// `limit`) and return the wire bytes, verbatim, of the events `server` may
+/// see. Shared by `/backfill` and `send_join`'s `timeline` (both want "recent
+/// PDUs as raw bytes").
 pub(crate) async fn events_before_raw(
-    store: &impl neutrino_store::DagStore,
+    store: &(impl neutrino_store::DagStore + neutrino_store::WithStateProvider),
     room_id: &ruma::RoomId,
     heads: &[&ruma::EventId],
     limit: usize,
+    server: &ruma::ServerName,
 ) -> Result<Vec<Box<serde_json::value::RawValue>>, neutrino_store::StorageError> {
+    let events = store.events_before(room_id, heads, limit).await?;
     Ok(store
-        .events_before(room_id, heads, limit)
+        .visible_to(
+            Viewer::Server {
+                name: server.to_owned(),
+                side: Side::After,
+            },
+            events,
+        )
         .await?
         .into_iter()
         .map(|e| e.raw)
@@ -198,17 +242,16 @@ pub(crate) fn map_apply_err(err: neutrino_engine::RoomActorError) -> FedError {
 /// `send_join` / `send_leave` / `invite` round-trips, so the copy we persist +
 /// fan out (and the response copy the peer keeps) carries our signature beside
 /// the origin's. A no-op on a trusted network (`signer()` is `None`). The event
-/// id is unchanged (signatures are outside the reference hash). An event that
-/// reached a handler came through `from_wire`, so `co_sign` only fails on a
-/// genuinely malformed `raw` — mapped to a 400.
+/// id is unchanged (signatures are outside the reference hash). Signing fails
+/// only on a malformed `raw` — mapped to a 400.
 pub(crate) fn co_sign_if_signed<S: crate::Store>(
     state: &crate::AppState<S>,
-    event: &mut neutrino_event::Event,
+    raw: &mut Box<serde_json::value::RawValue>,
     version: &neutrino_event::RoomVersion,
 ) -> Result<(), FedError> {
     if let Some(signer) = state.signer() {
         signer
-            .co_sign(event, version)
+            .co_sign_raw(raw, version)
             .map_err(|_| FedError::BadRequest("event cannot be co-signed"))?;
     }
     Ok(())
@@ -237,39 +280,63 @@ pub(crate) fn complete_membership_template(
     membership: &str,
     display_name: &str,
 ) -> Option<neutrino_event::Event> {
-    use neutrino_event::event_builder::EventBuilder;
-    // A make_* template is a protoevent, not a PDU: the resident authors it
-    // with OUR user as `sender`, so it can carry no valid signature, and it
-    // need not carry `origin_server_ts` / `hashes` / `depth` at all
-    // (gomatrixserverlib's template has none of them). So it is neither
-    // admitted nor parsed as an event — only its two DAG-pointer arrays are
-    // read. That is safe precisely because nothing here is trusted: the event
-    // is rebuilt below, re-validated by `EventBuilder::build`, and
-    // auth-checked by the resident.
-    let (prev_events, prev_state_events) =
-        match neutrino_event::validate::parse_template_dag_pointers(template) {
-            Ok(pointers) => pointers,
-            Err(e) => {
-                tracing::warn!(target: "neutrino_http", %room_id, %user, membership, error = %e, "could not parse the membership template from the resident server");
-                return None;
-            }
-        };
     // `user` is always our own local user here (we are completing our own
     // join/leave), so it carries the server-wide display name.
-    let mut content = json!({ "membership": membership });
-    crate::set_member_displayname(&mut content, display_name);
+    let mut content = RoomMemberEventContent::new(membership.into());
+    content.displayname = Some(display_name.to_owned());
+    let template = parse_membership_template(template, room_id, user)?;
+    complete_template_with_content(policy, version, &template, room_id, user, content)
+}
+
+/// Parse a remote make_* template, logging why it is unusable.
+///
+/// A make_* template is a protoevent, not a PDU: the resident authors it with
+/// OUR user as `sender`, so it can carry no valid signature, and it need not
+/// carry `origin_server_ts` / `hashes` / `depth` at all (gomatrixserverlib's
+/// template has none of them). So it is neither admitted nor parsed as an
+/// event — only the fields of [`MembershipTemplate`] are read. That is safe
+/// precisely because nothing here is trusted: the event is rebuilt from them,
+/// re-validated by `EventBuilder::build`, and auth-checked by the resident.
+///
+/// [`MembershipTemplate`]: neutrino_event::validate::MembershipTemplate
+pub(crate) fn parse_membership_template(
+    template: &serde_json::value::RawValue,
+    room_id: &ruma::RoomId,
+    user: &ruma::UserId,
+) -> Option<neutrino_event::validate::MembershipTemplate> {
+    neutrino_event::validate::MembershipTemplate::parse(template)
+        .inspect_err(|e| {
+            tracing::warn!(target: "neutrino_http", %room_id, %user, error = %e, "could not parse the membership template from the resident server");
+        })
+        .ok()
+}
+
+/// [`complete_membership_template`] with the member event's `content` supplied
+/// by the caller, for a membership that carries more than the display name
+/// (a knock's `reason`, a join's authoriser). The same complete-don't-echo rule
+/// applies: `content` must be built by us, never taken from the template.
+pub(crate) fn complete_template_with_content(
+    policy: &neutrino_event::EventPolicy,
+    version: &std::sync::Arc<neutrino_event::RoomVersion>,
+    template: &neutrino_event::validate::MembershipTemplate,
+    room_id: &ruma::RoomId,
+    user: &ruma::UserId,
+    content: RoomMemberEventContent,
+) -> Option<neutrino_event::Event> {
+    use neutrino_event::event_builder::EventBuilder;
+    let membership = content.membership.clone();
     match EventBuilder::new(user.to_owned(), "m.room.member".to_owned(), version.clone())
         .room_id(room_id.to_owned())
         .state_key(user.to_string())
         .content(content)
-        .prev_events(prev_events)
-        .prev_state_events(prev_state_events)
+        .prev_events(template.prev_events.clone())
+        .prev_state_events(template.prev_state_events.clone())
         .signer(policy.signer().cloned())
         .build()
     {
         Ok(event) => Some(event),
         Err(e) => {
-            tracing::warn!(target: "neutrino_http", %room_id, %user, membership, error = %e, "could not build the membership event from the resident's template");
+            tracing::warn!(target: "neutrino_http", %room_id, %user, %membership, error = %e, "could not build the membership event from the resident's template");
             None
         }
     }

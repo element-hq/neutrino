@@ -25,6 +25,16 @@ pub enum StorageError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StreamPos(pub u64);
 
+impl StreamPos {
+    /// The position as stored. Backfilled events sit at negative positions,
+    /// which `StreamPos` carries as their two's-complement bit pattern, so
+    /// the derived `Ord` places them after every live event; compare this
+    /// value to order events in the room's history.
+    pub fn signed(self) -> i64 {
+        self.0 as i64
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaginationToken(pub i64);
 
@@ -264,6 +274,26 @@ pub trait EventStore: Send + Sync {
     ) -> Result<Option<StreamPos>, StorageError>;
 
     /// Pre:  none.
+    /// Post: the `event_type` event `sender` sent into `room_id` under the
+    ///       client transaction id `txn_id`, or `None` if there is none.
+    async fn event_for_transaction(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        event_type: &str,
+        txn_id: &str,
+    ) -> Result<Option<Event>, StorageError>;
+
+    /// Pre:  none.
+    /// Post: `event_id` if it is a **client-visible** event in `room_id` (see
+    ///       `events_after`), else `None`.
+    async fn client_event(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+    ) -> Result<Option<Event>, StorageError>;
+
+    /// Pre:  none.
     /// Post: returns a receiver whose value is the `StreamPos` of the most recently
     ///       committed event — advanced by both `persist_event` and
     ///       `persist_historical_event`. Callers must subscribe *before* performing
@@ -391,6 +421,24 @@ pub trait DagStore: Send + Sync {
         &self,
         room_id: &RoomId,
     ) -> Result<Vec<OwnedEventId>, StorageError>;
+
+    /// Pre:  none.
+    /// Post: returns each event in `room_id` that has a backward extremity
+    ///       (see `backward_extremities`) among its `prev_events`, once, with
+    ///       those extremities. Empty for a fully-grounded room. Order
+    ///       unspecified.
+    async fn backward_extremity_successors(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<ExtremitySuccessor>, StorageError>;
+}
+
+/// An event with `prev_events` the store does not hold.
+#[derive(Debug, Clone)]
+pub struct ExtremitySuccessor {
+    pub event: Event,
+    /// The backward extremities among `event.prev_events`.
+    pub missing_prevs: Vec<OwnedEventId>,
 }
 
 /// The result of [`StagingStore::ancestry_gap`] — a snapshot of one PDU's
@@ -760,9 +808,9 @@ pub trait FederationInbox: Send + Sync {
     ) -> Result<bool, StorageError>;
 }
 
-/// The latest out-of-band `m.room.member` event a peer handed us for a local
-/// user in a room this server is not in — an invite, or the leave / ban that
-/// ended it — with the room version it was named under (there is no `rooms`
+/// The latest out-of-band `m.room.member` event for a local user in a room
+/// this server is not in — an invite or an accepted knock, or the leave / ban
+/// that ended it — with the room version it was named under (there is no `rooms`
 /// row to recover it from).
 #[derive(Debug, Clone)]
 pub struct OobMembership {
@@ -821,7 +869,7 @@ pub trait OobMembershipStore: Send + Sync {
     ///       watch (an out-of-band event is not a room event), but wakes its
     ///       subscribers once the row is written: readers of out-of-band
     ///       memberships wait on that watch. `InvalidInput` if `membership` is
-    ///       not one of the three. Writes nothing, returning the reason, if a
+    ///       not one of the four. Writes nothing, returning the reason, if a
     ///       user on `user_id`'s server is joined to `room_id`, or if `replaces`
     ///       is `Some` and the held row is not that event.
     async fn put_oob_membership(

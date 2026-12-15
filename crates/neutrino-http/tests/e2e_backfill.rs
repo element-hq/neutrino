@@ -270,3 +270,83 @@ async fn backfill_serves_remote_history_on_back_pagination() {
         );
     }
 }
+
+/// History longer than one backfill round (a peer serves at most 100 PDUs) is
+/// still reached in full: a page whose round stopped short keeps `end`, so the
+/// client's next page runs the next round.
+#[tokio::test]
+async fn back_pagination_continues_past_one_backfill_round() {
+    let a = start_node("alice").await;
+    let b = start_node("bob").await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let resp = http
+        .post(format!("{}/_matrix/client/v3/createRoom", a.http_base))
+        .json(&json!({ "preset": "public_chat" }))
+        .send()
+        .await
+        .expect("createRoom request");
+    let room_id = resp.json::<Value>().await.unwrap()["room_id"]
+        .as_str()
+        .expect("room_id")
+        .to_owned();
+
+    const N: usize = 150;
+    let msgs: Vec<String> = (1..=N).map(|i| format!("m{i}")).collect();
+    for (i, m) in msgs.iter().enumerate() {
+        let resp = http
+            .put(format!(
+                "{}/_matrix/client/v3/rooms/{room_id}/send/m.room.message/pre{i}",
+                a.http_base
+            ))
+            .json(&json!({ "msgtype": "m.text", "body": m }))
+            .send()
+            .await
+            .expect("send request");
+        assert_eq!(resp.status(), 200, "send {m}");
+    }
+
+    let resp = http
+        .post(format!(
+            "{}/_matrix/client/v3/join/{room_id}?server_name={}",
+            b.http_base, a.server_name
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("join request");
+    assert_eq!(resp.status(), 200, "federated join");
+
+    let mut bodies: Vec<String> = Vec::new();
+    let mut from: Option<String> = None;
+    let mut ended = false;
+    for _ in 0..20 {
+        let mut url = format!(
+            "{}/_matrix/client/v3/rooms/{room_id}/messages?dir=b&limit=200",
+            b.http_base
+        );
+        if let Some(f) = &from {
+            url.push_str(&format!("&from={f}"));
+        }
+        let page: Value = http.get(&url).send().await.unwrap().json().await.unwrap();
+        bodies.extend(
+            page["chunk"]
+                .as_array()
+                .expect("chunk")
+                .iter()
+                .filter_map(|e| e["content"]["body"].as_str())
+                .filter(|body| msgs.iter().any(|m| m == body))
+                .map(str::to_owned),
+        );
+        match page["end"].as_str() {
+            Some(end) => from = Some(end.to_owned()),
+            None => {
+                ended = true;
+                break;
+            }
+        }
+    }
+    bodies.reverse();
+    assert_eq!(bodies, msgs, "every message, oldest first");
+    assert!(ended, "pagination ends at the room's start");
+}

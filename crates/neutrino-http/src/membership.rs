@@ -10,11 +10,14 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
+use neutrino_event::JOIN_AUTHORISER_FIELD;
 use neutrino_store::Membership;
-use ruma::{OwnedUserId, RoomAliasId, RoomId, UserId};
+use ruma::{OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId};
 use serde_json::{Value, json};
 
+use crate::restricted::JoinVerdict;
 use crate::{AppState, AuthUser, Store, error_response, lock_app, room_actor_response};
+use neutrino_room::join_authorisation::AuthoriserChoice;
 
 /// Body extractor for the membership endpoints, whose request body is optional.
 /// `Option<Json<T>>` is not sufficient: axum yields `None` only when the
@@ -142,6 +145,35 @@ async fn change_membership<S: Store>(
     membership: &str,
     reason: Option<&str>,
 ) -> Result<(), axum::response::Response> {
+    send_member_event(
+        state,
+        sender,
+        room,
+        target,
+        membership_content(membership, reason),
+    )
+    .await
+}
+
+/// `m.room.member` content for `membership`, with `reason` when present.
+fn membership_content(membership: &str, reason: Option<&str>) -> Value {
+    let mut content = json!({ "membership": membership });
+    if let Some(r) = reason {
+        content["reason"] = json!(r);
+    }
+    content
+}
+
+/// Emit one `m.room.member` event with `content` through the room actor. See
+/// [`change_membership`].
+#[allow(clippy::result_large_err)] // see `parse_room`
+async fn send_member_event<S: Store>(
+    state: &AppState<S>,
+    sender: OwnedUserId,
+    room: &RoomId,
+    target: &UserId,
+    mut content: Value,
+) -> Result<(), axum::response::Response> {
     let (registry, store, own_server) = {
         let app = lock_app(state);
         (
@@ -150,10 +182,6 @@ async fn change_membership<S: Store>(
             app.config.server_name.clone(),
         )
     };
-    let mut content = json!({ "membership": membership });
-    if let Some(r) = reason {
-        content["reason"] = json!(r);
-    }
     // The `displayname` describes the state_key user; set the server-wide name
     // only when that target is one of our local users.
     if target.server_name().as_str() == own_server {
@@ -198,8 +226,14 @@ pub(crate) async fn join<S: Store>(
     // inviter's server (the SDK accepts invites through this endpoint and
     // supplies no `via`). Hosted rooms / no invite return None and
     // fall through to the local path below.
-    if let Some(resp) =
-        crate::federation::join::federated_join_if_remote(&state.0, &sender, &room, &[]).await
+    if let Some(resp) = crate::federation::join::federated_join_if_remote(
+        &state.0,
+        &sender,
+        &room,
+        &[],
+        reason.as_deref(),
+    )
+    .await
     {
         return resp;
     }
@@ -210,18 +244,90 @@ pub(crate) async fn join<S: Store>(
         Ok(_) => {}
         Err(resp) => return resp,
     }
-    match change_membership(
-        &state.0,
-        sender.clone(),
-        &room,
-        &sender,
-        "join",
-        reason.as_deref(),
-    )
-    .await
-    {
+    let mut content = membership_content("join", reason.as_deref());
+    match LocalJoin::plan(&state.0, &sender, &room).await {
+        Ok(LocalJoin::Direct(Some(authoriser))) => {
+            content[JOIN_AUTHORISER_FIELD] = json!(authoriser)
+        }
+        Ok(LocalJoin::Direct(None)) => {}
+        Ok(LocalJoin::ViaResidents(residents)) => {
+            return crate::federation::join::federated_join(
+                &state.0,
+                sender,
+                &room,
+                &residents,
+                reason.as_deref(),
+            )
+            .await;
+        }
+        Err(resp) => return resp,
+    }
+    match send_member_event(&state.0, sender.clone(), &room, &sender, content).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "room_id": room }))).into_response(),
         Err(resp) => resp,
+    }
+}
+
+/// How a local user's `/join` to a room proceeds.
+enum LocalJoin {
+    /// Join locally, naming this authoriser when the join rule needs one.
+    Direct(Option<OwnedUserId>),
+    /// Join through these other residents: the user meets the join rule, but
+    /// none of our members can authorise the join.
+    ViaResidents(Vec<OwnedServerName>),
+}
+
+impl LocalJoin {
+    /// Plan `sender`'s join to `room`, judging its restricted join rule.
+    #[allow(clippy::result_large_err)] // see `parse_room`
+    async fn plan<S: Store>(
+        state: &AppState<S>,
+        sender: &UserId,
+        room: &RoomId,
+    ) -> Result<Self, axum::response::Response> {
+        let (store, own_server) = {
+            let app = lock_app(state);
+            (app.store.clone(), app.config.server_name.clone())
+        };
+        let internal = |e: &dyn std::fmt::Display| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                &e.to_string(),
+            )
+        };
+        // An unknown room is the actor's 404 to report.
+        if !store.room_exists(room).await.map_err(|e| internal(&e))? {
+            return Ok(Self::Direct(None));
+        }
+        let own_server = OwnedServerName::try_from(own_server).map_err(|e| internal(&e))?;
+        let choice = AuthoriserChoice::BestOf(&own_server);
+        match JoinVerdict::judge(&*store, room, sender, &own_server, choice)
+            .await
+            .map_err(|e| internal(&e))?
+        {
+            JoinVerdict::Unrestricted => Ok(Self::Direct(None)),
+            JoinVerdict::Authorised(authoriser) => Ok(Self::Direct(Some(authoriser))),
+            JoinVerdict::NoAuthoriser => {
+                let mut residents = store.joined_servers(room).await.map_err(|e| internal(&e))?;
+                residents.retain(|server| *server != own_server);
+                if residents.is_empty() {
+                    return Err(error_response(
+                        StatusCode::FORBIDDEN,
+                        "M_FORBIDDEN",
+                        "no member of the room can authorise the join",
+                    ));
+                }
+                Ok(Self::ViaResidents(residents))
+            }
+            // A local user's joined rooms are rooms we are in, so a user we
+            // cannot judge has joined none of the allowed rooms.
+            JoinVerdict::NotAllowed | JoinVerdict::Undecidable => Err(error_response(
+                StatusCode::FORBIDDEN,
+                "M_FORBIDDEN",
+                "you are not joined to a room the join rule allows",
+            )),
+        }
     }
 }
 
@@ -262,13 +368,14 @@ pub(crate) async fn leave<S: Store>(
             );
         }
     };
-    // An out-of-band invite (held as a stub, for a room whose DAG cannot carry
-    // it) is declined via the federated leave handshake, the completed leave
-    // replacing the stub.
+    // An out-of-band invite or knock (held as a stub, for a room whose DAG
+    // cannot carry it) is left via the federated leave handshake, the
+    // completed leave replacing the stub.
     if resolved.as_ref().is_some_and(|r| r.out_of_band) {
         match store.get_oob_membership(&room, &sender).await {
-            Ok(Some(oob)) if oob.membership == Membership::Invite => {
-                return crate::federation::leave::reject_invite(&state.0, sender, &room, oob).await;
+            Ok(Some(oob)) if matches!(oob.membership, Membership::Invite | Membership::Knock) => {
+                return crate::federation::leave::leave_out_of_band(&state.0, sender, &room, oob)
+                    .await;
             }
             // Already left (or banned) out of band: nothing to leave.
             Ok(Some(_)) => return (StatusCode::OK, Json(json!({}))).into_response(),
@@ -336,12 +443,89 @@ pub(crate) async fn join_by_id_or_alias<S: Store>(
     // carries no server, so without one of these we can only try locally,
     // which 404s an unknown room). On None, fall through to the local path.
     let hints = crate::federation::join::parse_server_names(query.as_deref());
-    if let Some(resp) =
-        crate::federation::join::federated_join_if_remote(&state.0, &auth.0, &room, &hints).await
+    let reason = body_reason(body.0.as_ref());
+    if let Some(resp) = crate::federation::join::federated_join_if_remote(
+        &state.0,
+        &auth.0,
+        &room,
+        &hints,
+        reason.as_deref(),
+    )
+    .await
     {
         return resp;
     }
     join(state, auth, Path(room_id_or_alias), body).await
+}
+
+/// # `POST /_matrix/client/v3/knock/{roomIdOrAlias}`
+///
+/// The caller knocks on the room. An alias is unresolvable, as for
+/// [`join_by_id_or_alias`]. A room whose copy here is not live goes through
+/// the federated handshake (`federation::knock::federated_knock`) via the
+/// `via` / `server_name` hints; otherwise the knock is a local member event,
+/// authorised by rule 5.7. Knocking again while knocked is an idempotent `200`
+/// that keeps the original knock, as Synapse does.
+pub(crate) async fn knock<S: Store>(
+    state: State<AppState<S>>,
+    AuthUser(sender): AuthUser,
+    Path(room_id_or_alias): Path<String>,
+    RawQuery(query): RawQuery,
+    OptionalBody(body): OptionalBody,
+) -> axum::response::Response {
+    if RoomAliasId::parse(&room_id_or_alias).is_ok() {
+        return error_response(StatusCode::NOT_FOUND, "M_NOT_FOUND", "No such room alias");
+    }
+    let room = match parse_room(&room_id_or_alias) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let store = lock_app(&state.0).store.clone();
+    match store.resolved_member_event(&room, &sender).await {
+        Ok(Some(r)) if r.membership == Membership::Knock => {
+            return (StatusCode::OK, Json(json!({ "room_id": room }))).into_response();
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "M_UNKNOWN",
+                &e.to_string(),
+            );
+        }
+    }
+    let reason = body_reason(body.as_ref());
+    let hints = crate::federation::join::parse_server_names(query.as_deref());
+    match crate::federation::join::resident_candidates(&state.0, &room, &hints).await {
+        Ok(Some(candidates)) if !candidates.is_empty() => {
+            return crate::federation::knock::federated_knock(
+                &state.0,
+                sender,
+                &room,
+                &candidates,
+                reason.as_deref(),
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(resp) => return resp,
+    }
+    if let Err(resp) = require_room(&state.0, &room).await {
+        return resp;
+    }
+    match change_membership(
+        &state.0,
+        sender.clone(),
+        &room,
+        &sender,
+        "knock",
+        reason.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "room_id": room }))).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 /// Shared body for the target-from-body endpoints (`invite`/`kick`/`ban`):

@@ -7,7 +7,7 @@ A minimal Rust Matrix homeserver, embedded in Android via UniFFI. It sends and r
 - EDUs and E2EE are not implemented, but MUST be stubbed at the HTTP handler layer so the client works. Registration and login are stubbed.
 - Runs on a trusted network (unsigned events, the default) or an untrusted one (signed mode, `Config.trusted_network = false`).
 - The Client-Server API is for the on-device client only: no access control, no performance work.
-- Non-goals: rate limiting, distributed tracing (HTTP access logging is fine), restricted rooms.
+- Non-goals: rate limiting, distributed tracing (HTTP access logging is fine).
 
 How the crates fit together, and the invariants between them: ARCHITECTURE.md. Read it before changing anything that crosses a crate boundary.
 

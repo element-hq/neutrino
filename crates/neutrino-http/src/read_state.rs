@@ -180,7 +180,7 @@ async fn set_fully_read<S: Store>(
     if let Some(current) = store.room_account_data(user, room, FULLY_READ).await?
         && let Ok(current) = serde_json::from_str::<FullyReadEventContent>(current.get())
         && let Some(current_pos) = store.event_stream_pos(room, &current.event_id).await?
-        && current_pos >= new_pos
+        && current_pos.signed() >= new_pos.signed()
     {
         return Ok(());
     }
@@ -201,3 +201,6 @@ fn respond(written: Result<(), StorageError>) -> axum::response::Response {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -97,7 +97,7 @@ pub(crate) async fn handle<S: Store>(
     // keeps its singly-signed copy — fine, both verify by their sender's-server
     // signature. No-op on a trusted network. Event id unchanged.
     let mut event = event;
-    co_sign_if_signed(&state, &mut event, &version)?;
+    co_sign_if_signed(&state, &mut event.raw, &version)?;
 
     // Apply through the resident path: accept ⇒ persisted + fanned out; reject
     // ⇒ 403; idempotent re-send ⇒ Ok. (`apply_resident` enqueues the fan-out.)

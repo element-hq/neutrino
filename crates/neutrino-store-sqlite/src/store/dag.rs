@@ -31,13 +31,13 @@ use std::collections::{BinaryHeap, HashSet};
 
 use async_trait::async_trait;
 use deadpool_sqlite::rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use neutrino_store::{DagStore, Event, StorageError};
+use neutrino_store::{DagStore, Event, ExtremitySuccessor, StorageError};
 use ruma::{EventId, OwnedEventId, RoomId};
 
 use crate::{
     SqliteStore,
     error::Error,
-    row::{EVENT_COLUMNS, EventRow},
+    row::{EVENT_COLUMNS, EVENT_COLUMNS_PREFIXED, EventRow},
 };
 
 /// Fetch an event + its `prev_events` / `prev_state_events` from the DB,
@@ -477,6 +477,47 @@ impl DagStore for SqliteStore {
                     Error::Internal(format!("malformed parent_event_id in DB: {e}"))
                 })?;
                 out.push(id);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn backward_extremity_successors(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<ExtremitySuccessor>, StorageError> {
+        let room_id = room_id.to_owned();
+        self.run_read(move |conn| -> Result<Vec<ExtremitySuccessor>, Error> {
+            // One row per (successor, missing prev), grouped by successor.
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EVENT_COLUMNS_PREFIXED}, g.parent_event_id \
+                 FROM event_edges g \
+                 JOIN events e ON e.event_id = g.child_event_id \
+                 WHERE e.room_id = ? AND g.edge_type = 'prev' \
+                   AND g.parent_event_id NOT IN (SELECT event_id FROM events) \
+                 ORDER BY e.event_id"
+            ))?;
+            let rows = stmt.query_map(params![room_id.as_str()], |row| {
+                let parent: String = row.get("parent_event_id")?;
+                Ok((EventRow::try_from(row), parent))
+            })?;
+            let mut out: Vec<ExtremitySuccessor> = Vec::new();
+            for row in rows {
+                let (event, parent) = row?;
+                let parent = OwnedEventId::try_from(parent).map_err(|e| {
+                    Error::Internal(format!("malformed parent_event_id in DB: {e}"))
+                })?;
+                let event = event?.into_event();
+                match out.last_mut() {
+                    Some(last) if last.event.event_id == event.event_id => {
+                        last.missing_prevs.push(parent);
+                    }
+                    _ => out.push(ExtremitySuccessor {
+                        event,
+                        missing_prevs: vec![parent],
+                    }),
+                }
             }
             Ok(out)
         })
@@ -1554,6 +1595,75 @@ mod tests {
             ex,
             vec![missing_parent.to_owned()],
             "only the unheld prev target is an extremity"
+        );
+    }
+
+    // BE3: the successors of the backward extremities are the held events
+    // with an unheld prev, each once with all its unheld prevs. An event
+    // whose prevs are all held, an unheld `prev_state` parent and a
+    // successor in another room are not counted.
+    #[tokio::test]
+    async fn backward_extremity_successors_returns_events_with_dangling_prev() {
+        use crate::tests::{BOB_ROOM_ID, make_event, message, setup_room};
+        use serde_json::json;
+
+        let s = store_with_room().await;
+        setup_room(&s, *BOB_ROOM_ID, *ALICE_USER_ID).await;
+        let grounded = message(*ALICE_ROOM_ID, *ALICE_USER_ID, "grounded");
+        s.persist_historical_event(&grounded).await.unwrap();
+        let body = json!({"msgtype":"m.text","body":"c"});
+        let child = make_event(
+            *ALICE_ROOM_ID,
+            *ALICE_USER_ID,
+            "m.room.message",
+            None,
+            body.clone(),
+            0,
+            &[
+                grounded.event_id.as_ref(),
+                event_id!("$missing_a:hs1"),
+                event_id!("$missing_b:hs1"),
+            ],
+            &[],
+        );
+        let state_orphan = make_event(
+            *ALICE_ROOM_ID,
+            *ALICE_USER_ID,
+            "m.room.message",
+            None,
+            body.clone(),
+            1,
+            &[grounded.event_id.as_ref()],
+            &[event_id!("$missing_state:hs1")],
+        );
+        let elsewhere = make_event(
+            *BOB_ROOM_ID,
+            *ALICE_USER_ID,
+            "m.room.message",
+            None,
+            body,
+            2,
+            &[event_id!("$missing_elsewhere:hs1")],
+            &[],
+        );
+        for event in [&child, &state_orphan, &elsewhere] {
+            s.persist_historical_event(event).await.unwrap();
+        }
+
+        let successors = s
+            .backward_extremity_successors(*ALICE_ROOM_ID)
+            .await
+            .unwrap();
+        assert_eq!(successors.len(), 1);
+        assert_eq!(successors[0].event.event_id, child.event_id);
+        let mut missing = successors[0].missing_prevs.clone();
+        missing.sort();
+        assert_eq!(
+            missing,
+            vec![
+                event_id!("$missing_a:hs1").to_owned(),
+                event_id!("$missing_b:hs1").to_owned(),
+            ]
         );
     }
 

@@ -174,14 +174,25 @@ impl EventSigner {
         event: &mut crate::Event,
         version: &RoomVersion,
     ) -> Result<(), CoSignError> {
-        let parsed: CanonicalJsonValue = serde_json::from_str(event.raw.get())?;
+        self.co_sign_raw(&mut event.raw, version)
+    }
+
+    /// [`co_sign`](Self::co_sign) on wire bytes not yet admitted, for a
+    /// resident whose signature the event needs to pass admission (a join
+    /// naming one of our users as authoriser, rule 5.2).
+    pub fn co_sign_raw(
+        &self,
+        raw: &mut Box<serde_json::value::RawValue>,
+        version: &RoomVersion,
+    ) -> Result<(), CoSignError> {
+        let parsed: CanonicalJsonValue = serde_json::from_str(raw.get())?;
         let CanonicalJsonValue::Object(mut obj) = parsed else {
             return Err(CoSignError::NonObjectRoot);
         };
         self.sign_event(&mut obj, version)?;
         let bytes = canonical(&obj);
         let s = String::from_utf8(bytes).expect("canonical JSON is valid UTF-8");
-        event.raw = serde_json::value::RawValue::from_string(s)
+        *raw = serde_json::value::RawValue::from_string(s)
             .expect("canonical JSON parses as a RawValue");
         Ok(())
     }

@@ -118,6 +118,7 @@ fn build_stored_event(
         auth_events: Vec::new(),
         rejected: false,
         soft_failed: false,
+        transaction_id: None,
         raw,
     }
 }
@@ -3644,4 +3645,112 @@ async fn profiles_need_the_extension() {
     );
     let resp = handle(&state, alice, Request::new()).await.unwrap();
     assert!(resp.response.extensions.profiles.is_empty());
+}
+
+#[tokio::test]
+async fn timeline_omits_history_before_the_users_join() {
+    use neutrino_event::event_builder::EventBuilder;
+    use ruma::OwnedUserId;
+
+    let (store, _tmp) = fresh_store().await;
+    let alice: OwnedUserId = "@alice:example.org".parse().unwrap();
+    let bob: OwnedUserId = "@bob:example.org".parse().unwrap();
+    let build = |sender: &OwnedUserId,
+                 event_type: &str,
+                 state_key: Option<&str>,
+                 content: Value,
+                 room: Option<&OwnedRoomId>,
+                 prev: Option<(&Event, &Event)>| {
+        let mut builder = EventBuilder::new(
+            sender.clone(),
+            event_type.to_owned(),
+            neutrino_event::base_version().clone(),
+        )
+        .content(content);
+        if let Some(room) = room {
+            builder = builder.room_id(room.clone());
+        }
+        if let Some(state_key) = state_key {
+            builder = builder.state_key(state_key.to_owned());
+        }
+        if let Some((prev, prev_state)) = prev {
+            builder = builder
+                .prev_events(vec![prev.event_id.clone()])
+                .prev_state_events(vec![prev_state.event_id.clone()]);
+        }
+        builder.build().expect("build event")
+    };
+    let create = build(
+        &alice,
+        "m.room.create",
+        Some(""),
+        serde_json::json!({ "room_version": ROOM_VERSION_ID }),
+        None,
+        None,
+    );
+    let room = create.room_id.clone();
+    let alice_join = build(
+        &alice,
+        "m.room.member",
+        Some(alice.as_str()),
+        serde_json::json!({ "membership": "join" }),
+        Some(&room),
+        Some((&create, &create)),
+    );
+    let visibility = build(
+        &alice,
+        "m.room.history_visibility",
+        Some(""),
+        serde_json::json!({ "history_visibility": "joined" }),
+        Some(&room),
+        Some((&alice_join, &alice_join)),
+    );
+    let message = |body: &str, prev: &Event, prev_state: &Event| {
+        build(
+            &alice,
+            "m.room.message",
+            None,
+            serde_json::json!({ "msgtype": "m.text", "body": body }),
+            Some(&room),
+            Some((prev, prev_state)),
+        )
+    };
+    let before = message("before", &visibility, &visibility);
+    let bob_join = build(
+        &bob,
+        "m.room.member",
+        Some(bob.as_str()),
+        serde_json::json!({ "membership": "join" }),
+        Some(&room),
+        Some((&before, &visibility)),
+    );
+    let after = message("after", &bob_join, &bob_join);
+    // `create_room` is a path that maintains the state index `persist_event`
+    // does not.
+    store
+        .create_room(&create, &[alice_join, visibility, before, bob_join, after])
+        .await
+        .expect("create_room");
+    let state = SyncState::new(store.clone(), no_shutdown());
+
+    let timeline_bodies = |user: OwnedUserId| {
+        let state = &state;
+        let room = room.clone();
+        async move {
+            let mut req = Request::new();
+            req.lists.insert("all".to_string(), list_with(10, vec![]));
+            let resp = handle(state, &user, req).await.unwrap().response;
+            resp.rooms[&room]
+                .timeline
+                .iter()
+                .filter_map(|ev| {
+                    ev.get_field::<Value>("content")
+                        .unwrap()
+                        .and_then(|c| c.get("body").and_then(Value::as_str).map(str::to_owned))
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(timeline_bodies(bob).await, vec!["after"]);
+    assert_eq!(timeline_bodies(alice).await, vec!["before", "after"]);
 }

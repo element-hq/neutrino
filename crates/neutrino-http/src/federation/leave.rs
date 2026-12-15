@@ -1,19 +1,23 @@
-//! Outbound federated invite-rejection (joining-server side).
+//! Outbound federated leave from an out-of-band membership (joining-server
+//! side).
 //!
-//! When a local user declines an **out-of-band invite** — an invite for a room
-//! this server is not in, held only as an [`OobMembershipStore`] stub with no
-//! room state — the CSAPI `/leave` handler delegates here. We:
+//! When a local user declines an **out-of-band invite** or rescinds an
+//! **out-of-band knock** — a membership for a room this server is not in, held
+//! only as an [`OobMembershipStore`] stub with no room state — the CSAPI
+//! `/leave` handler delegates here. We:
 //!
-//! 1. resolve the inviting server from the invite event's `sender` domain;
+//! 1. resolve a resident server: the invite event's `sender` domain, or for a
+//!    knock the creator's, from the stripped `m.room.create` in its
+//!    `unsigned.knock_room_state`;
 //! 2. run a **best-effort** `make_leave` → complete → `send_leave` handshake to
 //!    it (so the resident records our departure); and
-//! 3. record the completed leave over the invite stub — sync then shows the
-//!    room as left — or, if the handshake failed, drop the stub.
+//! 3. record the completed leave over the stub — sync then shows the room as
+//!    left — or, if the handshake failed, drop the stub.
 //!
-//! Step 3 always succeeds locally: the user stops seeing the invite even if the
-//! inviting server is unreachable, and we never block the client on the
-//! federation round-trip. The handshake failing is not an error — the invite
-//! was never real room state for us.
+//! Step 3 always succeeds locally: the user stops seeing the invite or knock
+//! even if the resident is unreachable, and we never block the client on the
+//! federation round-trip. The handshake failing is not an error — the stub was
+//! never real room state for us.
 //!
 //! ## Security: complete, don't echo
 //!
@@ -28,8 +32,12 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use neutrino_store::Membership;
 use neutrino_store::OobMembership;
-use ruma::{OwnedUserId, RoomId, ServerName, UserId};
+use ruma::events::AnyStrippedStateEvent;
+use ruma::serde::Raw;
+use ruma::{OwnedServerName, OwnedUserId, RoomId, ServerName, UserId};
+use serde::Deserialize;
 use serde_json::json;
 use tracing::warn;
 
@@ -37,14 +45,14 @@ use crate::federation::client::FederationClient;
 use crate::federation::complete_membership_template;
 use crate::{AppState, Store, error_response, lock_app};
 
-/// Reject an out-of-band invite. The caller (`membership::leave`) passes the
-/// already-loaded `invite` stub (so we don't re-read it). Always returns
+/// Leave from an out-of-band invite or knock. The caller (`membership::leave`)
+/// passes the already-loaded `stub` (so we don't re-read it). Always returns
 /// `200 {}` unless the local stub write itself fails (a real storage fault).
-pub(crate) async fn reject_invite<S: Store>(
+pub(crate) async fn leave_out_of_band<S: Store>(
     state: &AppState<S>,
     user: OwnedUserId,
     room_id: &RoomId,
-    invite: OobMembership,
+    stub: OobMembership,
 ) -> Response {
     let (store, policy, client) = {
         let app = lock_app(state);
@@ -55,33 +63,36 @@ pub(crate) async fn reject_invite<S: Store>(
         )
     };
 
-    // Best-effort federated decline to the inviting server (the invite's sender
-    // domain). Any failure (unreachable, refused, malformed template) is logged
-    // *with its underlying cause* and swallowed — the local write below is what
-    // the client relies on.
-    let dest = invite.event.sender.server_name().to_owned();
+    // Best-effort federated leave to a resident. Any failure (unknown
+    // resident, unreachable, refused, malformed template) is logged *with its
+    // underlying cause* and swallowed — the local write below is what the
+    // client relies on.
     let display_name = crate::local_display_name(&*store).await;
-    let local = match try_federated_leave(&client, &policy, &dest, room_id, &user, &display_name)
-        .await
-    {
-        // The completed leave replaces the invite: sync shows the room as left.
+    let outcome = match leave_destination(&stub) {
+        Some(dest) => try_federated_leave(&client, &policy, &dest, room_id, &user, &display_name)
+            .await
+            .map_err(|e| format!("via {dest}: {e}")),
+        None => Err("no resident server is known".to_owned()),
+    };
+    let local = match outcome {
+        // The completed leave replaces the stub: sync shows the room as left.
         // Refused if we have since joined (the leave then reaches us in-room)
-        // or the invite was replaced meanwhile (the newer one stands).
+        // or the stub was replaced meanwhile (the newer one stands).
         Ok(leave) => store
             .put_oob_membership(
                 room_id,
                 &user,
                 &leave,
-                &invite.room_version,
-                Some(&invite.event.event_id),
+                &stub.room_version,
+                Some(&stub.event.event_id),
             )
             .await
             .map(drop),
-        // No leave event to show; drop the stub so the invite at least vanishes.
+        // No leave event to show; drop the stub so it at least vanishes.
         Err(e) => {
-            warn!(%room_id, %dest, error = %e, "federated leave (invite reject) failed; rejecting locally anyway");
+            warn!(%room_id, error = %e, "federated leave from an out-of-band membership failed; leaving locally anyway");
             store
-                .remove_oob_membership(room_id, &user, Some(&invite.event.event_id))
+                .remove_oob_membership(room_id, &user, Some(&stub.event.event_id))
                 .await
         }
     };
@@ -95,7 +106,36 @@ pub(crate) async fn reject_invite<S: Store>(
     }
 }
 
-/// Run the `make_leave` → complete → `send_leave` handshake against the inviting
+/// The resident to send an out-of-band leave through: an invite's sender, or
+/// the room creator named by a knock's stripped `m.room.create`.
+fn leave_destination(stub: &OobMembership) -> Option<OwnedServerName> {
+    match stub.membership {
+        Membership::Invite => Some(stub.event.sender.server_name().to_owned()),
+        Membership::Knock => {
+            #[derive(Deserialize)]
+            struct Knock {
+                unsigned: Unsigned,
+            }
+            #[derive(Deserialize)]
+            struct Unsigned {
+                knock_room_state: Vec<Raw<AnyStrippedStateEvent>>,
+            }
+            let knock: Knock = serde_json::from_str(stub.event.raw.get()).ok()?;
+            knock
+                .unsigned
+                .knock_room_state
+                .iter()
+                .find_map(|s| match s.deserialize().ok()? {
+                    AnyStrippedStateEvent::RoomCreate(create) => Some(create.sender),
+                    _ => None,
+                })
+                .map(|creator| creator.server_name().to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Run the `make_leave` → complete → `send_leave` handshake against a resident
 /// server, returning the completed leave the resident accepted. On failure the
 /// reason (including the underlying transport/HTTP error) is what the caller
 /// logs before swallowing it.

@@ -1255,3 +1255,331 @@ async fn messages_requires_membership() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["errcode"], json!("M_INVALID_PARAM"), "{body}");
 }
+
+/// A room created with `history_visibility: joined` in `initial_state` hides
+/// what was said before a user joined from that user's `/messages`.
+#[tokio::test]
+async fn messages_omit_history_from_before_the_users_join() {
+    let (app, _tmp) = test_router().await;
+    let (_alice_id, alice_tok) = register(&app, "alice").await;
+    let (_bob_id, bob_tok) = register(&app, "bob").await;
+
+    let (s, room) = send(
+        &app,
+        "POST",
+        "/_matrix/client/v3/createRoom",
+        Some(&alice_tok),
+        &json!({
+            "preset": "public_chat",
+            "initial_state": [
+                { "type": "m.room.history_visibility", "state_key": "", "content": { "history_visibility": "joined" } },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{room}");
+    let room_id = room["room_id"].as_str().unwrap().to_owned();
+    let say = |body: &'static str, txn: &'static str| {
+        let (app, room_id, tok) = (app.clone(), room_id.clone(), alice_tok.clone());
+        async move {
+            let (s, resp) = send(
+                &app,
+                "PUT",
+                &format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/{txn}"),
+                Some(&tok),
+                &json!({ "msgtype": "m.text", "body": body }),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{resp}");
+        }
+    };
+
+    say("before", "t1").await;
+    let (s, body) = send(
+        &app,
+        "POST",
+        &format!("/_matrix/client/v3/rooms/{room_id}/join"),
+        Some(&bob_tok),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    say("after", "t2").await;
+
+    let bodies = |tok: String| {
+        let (app, room_id) = (app.clone(), room_id.clone());
+        async move {
+            let (s, page) = send(
+                &app,
+                "GET",
+                &format!("/_matrix/client/v3/rooms/{room_id}/messages?dir=b&limit=50"),
+                Some(&tok),
+                &json!({}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{page}");
+            page["chunk"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e.pointer("/content/body").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(bodies(bob_tok).await, vec!["after"]);
+    assert_eq!(bodies(alice_tok.clone()).await, vec!["after", "before"]);
+}
+
+/// Creates a public room owned by `tok` with the given history visibility and
+/// sends one message to it, returning the room and message ids.
+async fn room_with_message(app: &axum::Router, tok: &str, visibility: &str) -> (String, String) {
+    let (s, room) = send(
+        app,
+        "POST",
+        "/_matrix/client/v3/createRoom",
+        Some(tok),
+        &json!({
+            "preset": "public_chat",
+            "initial_state": [
+                { "type": "m.room.history_visibility", "state_key": "", "content": { "history_visibility": visibility } },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{room}");
+    let room_id = room["room_id"].as_str().unwrap().to_owned();
+    let (s, sent) = send(
+        app,
+        "PUT",
+        &format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/t1"),
+        Some(tok),
+        &json!({ "msgtype": "m.text", "body": "hello" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{sent}");
+    (room_id, sent["event_id"].as_str().unwrap().to_owned())
+}
+
+async fn fetch_event(
+    app: &axum::Router,
+    tok: &str,
+    room_id: &str,
+    event_id: &str,
+) -> (StatusCode, Value) {
+    send(
+        app,
+        "GET",
+        &format!("/_matrix/client/v3/rooms/{room_id}/event/{event_id}"),
+        Some(tok),
+        &json!({}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn get_event_returns_the_full_event_to_a_member() {
+    let (app, _tmp) = test_router().await;
+    let (alice_id, alice_tok) = register(&app, "alice").await;
+    let (room_id, event_id) = room_with_message(&app, &alice_tok, "shared").await;
+
+    let (s, ev) = fetch_event(&app, &alice_tok, &room_id, &event_id).await;
+    assert_eq!(s, StatusCode::OK, "{ev}");
+    assert_eq!(ev["type"], json!("m.room.message"), "{ev}");
+    assert_eq!(
+        ev["content"],
+        json!({ "msgtype": "m.text", "body": "hello" }),
+        "{ev}"
+    );
+    assert_eq!(ev["room_id"], json!(room_id), "{ev}");
+    assert_eq!(ev["sender"], json!(alice_id), "{ev}");
+    assert_eq!(ev["event_id"], json!(event_id), "{ev}");
+    assert!(ev["origin_server_ts"].is_u64(), "{ev}");
+}
+
+#[tokio::test]
+async fn get_event_in_another_room_is_404() {
+    let (app, _tmp) = test_router().await;
+    let (_alice_id, alice_tok) = register(&app, "alice").await;
+    let (_room_a, event_id) = room_with_message(&app, &alice_tok, "shared").await;
+    let (room_b, _) = room_with_message(&app, &alice_tok, "shared").await;
+
+    let (s, body) = fetch_event(&app, &alice_tok, &room_b, &event_id).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["errcode"], json!("M_NOT_FOUND"), "{body}");
+}
+
+#[tokio::test]
+async fn get_event_applies_history_visibility() {
+    let (app, _tmp) = test_router().await;
+    let (_alice_id, alice_tok) = register(&app, "alice").await;
+    let (_bob_id, bob_tok) = register(&app, "bob").await;
+
+    let (shared_room, shared_event) = room_with_message(&app, &alice_tok, "shared").await;
+    let (s, body) = fetch_event(&app, &bob_tok, &shared_room, &shared_event).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "non-member, shared: {body}");
+
+    let (readable_room, readable_event) =
+        room_with_message(&app, &alice_tok, "world_readable").await;
+    let (s, body) = fetch_event(&app, &bob_tok, &readable_room, &readable_event).await;
+    assert_eq!(s, StatusCode::OK, "non-member, world_readable: {body}");
+
+    let (joined_room, joined_event) = room_with_message(&app, &alice_tok, "joined").await;
+    let (s, body) = send(
+        &app,
+        "POST",
+        &format!("/_matrix/client/v3/rooms/{joined_room}/join"),
+        Some(&bob_tok),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, body) = fetch_event(&app, &bob_tok, &joined_room, &joined_event).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "sent before join, joined: {body}");
+    let after_join = send_with_txn(&app, &alice_tok, &joined_room, "after-join", "hi").await;
+    let (s, body) = fetch_event(&app, &bob_tok, &joined_room, &after_join).await;
+    assert_eq!(s, StatusCode::OK, "sent after join, joined: {body}");
+}
+
+/// A user who joined a `shared` room and left keeps the history up to their
+/// departure, and sees nothing sent after it.
+#[tokio::test]
+async fn get_event_shows_a_departed_user_shared_history_up_to_their_departure() {
+    let (app, _tmp) = test_router().await;
+    let (_alice_id, alice_tok) = register(&app, "alice").await;
+    let (_bob_id, bob_tok) = register(&app, "bob").await;
+    let (room_id, before_join) = room_with_message(&app, &alice_tok, "shared").await;
+    for action in ["join", "leave"] {
+        let (s, body) = send(
+            &app,
+            "POST",
+            &format!("/_matrix/client/v3/rooms/{room_id}/{action}"),
+            Some(&bob_tok),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{action}: {body}");
+    }
+    let after_leave = send_with_txn(&app, &alice_tok, &room_id, "after-leave", "hi").await;
+
+    let (s, body) = fetch_event(&app, &bob_tok, &room_id, &before_join).await;
+    assert_eq!(s, StatusCode::OK, "sent before join: {body}");
+    let (s, body) = fetch_event(&app, &bob_tok, &room_id, &after_leave).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "sent after leave: {body}");
+}
+
+async fn send_with_txn(
+    app: &axum::Router,
+    tok: &str,
+    room_id: &str,
+    txn_id: &str,
+    body: &str,
+) -> String {
+    let (s, sent) = send(
+        app,
+        "PUT",
+        &format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.message/{txn_id}"),
+        Some(tok),
+        &json!({ "msgtype": "m.text", "body": body }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{sent}");
+    sent["event_id"].as_str().unwrap().to_owned()
+}
+
+/// Complement `TestTxnIdempotency`.
+#[tokio::test]
+async fn send_is_idempotent_per_room_and_transaction_id() {
+    let (app, _tmp) = test_router().await;
+    let (_alice_id, alice_tok) = register(&app, "alice").await;
+    let (room_1, _) = room_with_message(&app, &alice_tok, "shared").await;
+    let (room_2, _) = room_with_message(&app, &alice_tok, "shared").await;
+
+    let first = send_with_txn(&app, &alice_tok, &room_1, "abc", "first").await;
+    let repeat = send_with_txn(&app, &alice_tok, &room_1, "abc", "first").await;
+    let changed = send_with_txn(&app, &alice_tok, &room_1, "abc", "second").await;
+    let other_room = send_with_txn(&app, &alice_tok, &room_2, "abc", "first").await;
+
+    assert_eq!(repeat, first);
+    assert_eq!(changed, first);
+    assert_ne!(other_room, first);
+}
+
+#[tokio::test]
+async fn transaction_id_is_shown_to_the_sender_only() {
+    let (app, _tmp) = test_router().await;
+    let (_alice_id, alice_tok) = register(&app, "alice").await;
+    let (_bob_id, bob_tok) = register(&app, "bob").await;
+    let (room_id, _) = room_with_message(&app, &alice_tok, "shared").await;
+    let (s, body) = send(
+        &app,
+        "POST",
+        &format!("/_matrix/client/v3/rooms/{room_id}/join"),
+        Some(&bob_tok),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let event_id = send_with_txn(&app, &alice_tok, &room_id, "abcdefg", "hello").await;
+
+    let txn_on_event = |tok: String| {
+        let (app, room_id, event_id) = (app.clone(), room_id.clone(), event_id.clone());
+        async move {
+            let (s, ev) = fetch_event(&app, &tok, &room_id, &event_id).await;
+            assert_eq!(s, StatusCode::OK, "{ev}");
+            ev.pointer("/unsigned/transaction_id").cloned()
+        }
+    };
+    let txn_on_messages = |tok: String| {
+        let (app, room_id, event_id) = (app.clone(), room_id.clone(), event_id.clone());
+        async move {
+            let (s, page) = send(
+                &app,
+                "GET",
+                &format!("/_matrix/client/v3/rooms/{room_id}/messages?dir=b&limit=50"),
+                Some(&tok),
+                &json!({}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{page}");
+            page["chunk"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["event_id"] == json!(event_id))
+                .expect("event in timeline")
+                .pointer("/unsigned/transaction_id")
+                .cloned()
+        }
+    };
+    let txn_on_sync = |tok: String| {
+        let (app, room_id, event_id) = (app.clone(), room_id.clone(), event_id.clone());
+        async move {
+            let (s, sync) = send(
+                &app,
+                "GET",
+                "/_matrix/client/v3/sync",
+                Some(&tok),
+                &json!({}),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{sync}");
+            sync["rooms"]["join"][&room_id]["timeline"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["event_id"] == json!(event_id))
+                .expect("event in timeline")
+                .pointer("/unsigned/transaction_id")
+                .cloned()
+        }
+    };
+
+    let expected = Some(json!("abcdefg"));
+    assert_eq!(txn_on_event(alice_tok.clone()).await, expected);
+    assert_eq!(txn_on_messages(alice_tok.clone()).await, expected);
+    assert_eq!(txn_on_sync(alice_tok.clone()).await, expected);
+    assert_eq!(txn_on_event(bob_tok.clone()).await, None);
+    assert_eq!(txn_on_messages(bob_tok.clone()).await, None);
+    assert_eq!(txn_on_sync(bob_tok).await, None);
+}

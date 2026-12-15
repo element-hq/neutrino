@@ -133,6 +133,7 @@ pub(crate) fn make_event(
         auth_events: Vec::new(),
         rejected: false,
         soft_failed: false,
+        transaction_id: None,
         raw,
     }
 }
@@ -174,6 +175,7 @@ pub(crate) fn make_event_with_raw_json(
         auth_events: Vec::new(),
         rejected: false,
         soft_failed: false,
+        transaction_id: None,
         raw,
     }
 }

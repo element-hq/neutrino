@@ -124,6 +124,7 @@ pub fn make_event(
         auth_events: Vec::new(),
         rejected: false,
         soft_failed: false,
+        transaction_id: None,
         raw,
     }
 }

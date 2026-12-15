@@ -105,6 +105,9 @@ enum Command {
         /// `Some` for a state event, `None` for a message-type event.
         state_key: Option<String>,
         content: Value,
+        /// The client transaction id; a repeat resolves to the event the
+        /// first send persisted.
+        transaction_id: Option<String>,
         reply: oneshot::Sender<Result<Arc<Event>, RoomActorError>>,
     },
     /// Apply a fully-formed PDU received over federation. Unlike [`Self::Send`]
@@ -171,10 +174,11 @@ impl<S: StorageBackend + WithStateProvider + 'static> RoomActor<S> {
                     event_type,
                     state_key,
                     content,
+                    transaction_id,
                     reply,
                 } => {
                     let outcome = self
-                        .handle_send(sender, event_type, state_key, content)
+                        .handle_send(sender, event_type, state_key, content, transaction_id)
                         .await;
                     // The caller may have given up (dropped the receiver);
                     // that's fine — the apply already committed or didn't.
@@ -426,17 +430,29 @@ impl<S: StorageBackend + WithStateProvider + 'static> RoomActor<S> {
         event_type: String,
         state_key: Option<String>,
         content: Value,
+        transaction_id: Option<String>,
     ) -> Result<Arc<Event>, RoomActorError> {
+        // The actor handles one command at a time, so a repeat cannot pass
+        // this lookup while the first send is still being persisted.
+        if let Some(txn_id) = &transaction_id
+            && let Some(sent) = self
+                .store
+                .event_for_transaction(self.room.room_id(), &sender, &event_type, txn_id)
+                .await?
+        {
+            return Ok(Arc::new(sent));
+        }
         // Build the event on the room's current heads — the state machine owns
         // the builder (`RoomCore::build_local_event`) so the actor and the
         // createRoom batch share one construction path.
-        let event = self.room.build_local_event(
+        let mut event = self.room.build_local_event(
             sender,
             event_type,
             state_key,
             content,
             self.policy.signer(),
         )?;
+        event.transaction_id = transaction_id;
 
         let (next, effects) = self.run_apply("local", event).await?;
 
@@ -693,6 +709,23 @@ impl<S: StorageBackend + WithStateProvider + 'static> RoomRegistry<S> {
         state_key: Option<String>,
         content: Value,
     ) -> Result<Arc<Event>, RoomActorError> {
+        self.send(room_id, sender, event_type, state_key, content, None)
+            .await
+    }
+
+    /// As [`Self::send_event`], carrying the client transaction id
+    /// `transaction_id`. A repeat of `(room_id, sender, event_type,
+    /// transaction_id)` returns the event the first send persisted and builds
+    /// nothing.
+    pub async fn send(
+        &self,
+        room_id: &RoomId,
+        sender: OwnedUserId,
+        event_type: String,
+        state_key: Option<String>,
+        content: Value,
+        transaction_id: Option<String>,
+    ) -> Result<Arc<Event>, RoomActorError> {
         let actor = self.actor_for(room_id).await?;
         let (reply, rx) = oneshot::channel();
         actor
@@ -701,6 +734,7 @@ impl<S: StorageBackend + WithStateProvider + 'static> RoomRegistry<S> {
                 event_type,
                 state_key,
                 content,
+                transaction_id,
                 reply,
             })
             .await
@@ -916,6 +950,41 @@ mod tests {
             .expect("room exists");
         assert_eq!(timeline, [event.event_id.clone()].into_iter().collect());
         assert_eq!(state, [event.event_id.clone()].into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn concurrent_sends_of_one_transaction_build_one_event() {
+        let (registry, _store, room_id, alice) = setup().await;
+        registry
+            .send_event(
+                &room_id,
+                alice.clone(),
+                "m.room.member".to_owned(),
+                Some(alice.to_string()),
+                json!({ "membership": "join" }),
+            )
+            .await
+            .expect("join");
+        let send = |event_type: &str, body: &str| {
+            registry.send(
+                &room_id,
+                alice.clone(),
+                event_type.to_owned(),
+                None,
+                json!({ "msgtype": "m.text", "body": body }),
+                Some("txn-1".to_owned()),
+            )
+        };
+
+        let (first, retry) = tokio::join!(
+            send("m.room.message", "first"),
+            send("m.room.message", "retry")
+        );
+        let other_type = send("org.example.other", "other").await.expect("other");
+
+        let (first, retry) = (first.expect("first"), retry.expect("retry"));
+        assert_eq!(first.event_id, retry.event_id);
+        assert_ne!(other_type.event_id, first.event_id);
     }
 
     #[tokio::test]

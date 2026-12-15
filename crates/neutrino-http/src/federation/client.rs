@@ -22,6 +22,8 @@ use neutrino_event::{EventSigner, SIGNING_KEY_ID};
 use neutrino_lb::GROUP_HEADER;
 use reqwest::{Client, Method, Url};
 use ruma::canonical_json::{CanonicalJsonObject, CanonicalJsonValue};
+use ruma::events::AnyStrippedStateEvent;
+use ruma::serde::Raw;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, ServerName, UserId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -55,9 +57,10 @@ pub(crate) enum FederationClientError {
     #[error("federation transport error: {0}")]
     Transport(#[from] reqwest::Error),
     /// The peer answered with a non-2xx status. Carries the raw code so the
-    /// caller can distinguish e.g. a 4xx (give up) from a 5xx (retry).
+    /// caller can distinguish e.g. a 4xx (give up) from a 5xx (retry), and the
+    /// body's Matrix `errcode` when it has one.
     #[error("peer returned HTTP {0}")]
-    Status(u16),
+    Status(u16, Option<String>),
     /// The target URL could not be built from the destination + room id.
     /// Unreachable for a validated `ServerName` + a base `http://` URL, but
     /// surfaced rather than panicked on.
@@ -487,7 +490,7 @@ impl FederationClient {
         event_id: &EventId,
         event: &RawJsonValue,
         room_version: &str,
-        invite_room_state: &[Value],
+        invite_room_state: &[Raw<AnyStrippedStateEvent>],
     ) -> Result<InviteResponse, FederationClientError> {
         info!(target: "neutrino_http", %dest, %room_id, %event_id, "outbound PUT /_matrix/federation/v2/invite");
         let mut url = Url::parse(&format!(
@@ -577,6 +580,69 @@ impl FederationClient {
         }
         Ok(())
     }
+
+    /// `GET http://{dest}/_matrix/federation/v1/make_knock/{room}/{user}?ver={ver}`
+    /// — request a knock template from the resident (the first half of the
+    /// knock handshake). Version negotiation is as [`Self::make_join`].
+    pub(crate) async fn make_knock(
+        &self,
+        dest: &ServerName,
+        room_id: &RoomId,
+        user_id: &UserId,
+        vers: &[&str],
+    ) -> Result<MakeKnockResponse, FederationClientError> {
+        info!(target: "neutrino_http", %dest, %room_id, %user_id, "outbound GET /_matrix/federation/v1/make_knock");
+        let mut url = Url::parse(&format!(
+            "{}/_matrix/federation/v1/make_knock",
+            self.base_url(dest)
+        ))
+        .map_err(|_| FederationClientError::InvalidUrl)?;
+        url.path_segments_mut()
+            .map_err(|()| FederationClientError::InvalidUrl)?
+            .push(room_id.as_str())
+            .push(user_id.as_str());
+        for ver in vers {
+            url.query_pairs_mut().append_pair("ver", ver);
+        }
+
+        let resp = self
+            .send(self.request(Method::GET, url, dest, None::<&Value>)?)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(non_2xx_error(resp, dest, "GET /make_knock").await);
+        }
+        parse_2xx::<MakeKnockResponse>(resp, dest, "GET /make_knock").await
+    }
+
+    /// `PUT http://{dest}/_matrix/federation/v1/send_knock/{room}/{event_id}`
+    /// carrying the completed knock `event` — the second half of the knock
+    /// handshake. Returns the resident's stripped `knock_room_state`.
+    pub(crate) async fn send_knock(
+        &self,
+        dest: &ServerName,
+        room_id: &RoomId,
+        event_id: &EventId,
+        event: &RawJsonValue,
+    ) -> Result<SendKnockResponse, FederationClientError> {
+        info!(target: "neutrino_http", %dest, %room_id, %event_id, "outbound PUT /_matrix/federation/v1/send_knock");
+        let mut url = Url::parse(&format!(
+            "{}/_matrix/federation/v1/send_knock",
+            self.base_url(dest)
+        ))
+        .map_err(|_| FederationClientError::InvalidUrl)?;
+        url.path_segments_mut()
+            .map_err(|()| FederationClientError::InvalidUrl)?
+            .push(room_id.as_str())
+            .push(event_id.as_str());
+
+        let resp = self
+            .send(self.request(Method::PUT, url, dest, Some(&event))?)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(non_2xx_error(resp, dest, "PUT /send_knock").await);
+        }
+        parse_2xx::<SendKnockResponse>(resp, dest, "PUT /send_knock").await
+    }
 }
 
 /// Drain a non-2xx federation response into a [`FederationClientError::Status`],
@@ -594,9 +660,18 @@ async fn non_2xx_error(
     // failure degrades to an empty body (logged as `body=""`) — the status is
     // what matters.
     let body = resp.text().await.unwrap_or_default();
+    let errcode = serde_json::from_str::<MatrixErrorBody>(&body)
+        .ok()
+        .map(|b| b.errcode);
     let body: String = body.chars().take(BODY_LOG_LIMIT).collect();
     warn!(target: "neutrino_http", %dest, endpoint, status, %body, "federation peer returned non-2xx");
-    FederationClientError::Status(status)
+    FederationClientError::Status(status, errcode)
+}
+
+/// The `errcode` of a Matrix error response body.
+#[derive(Deserialize)]
+struct MatrixErrorBody {
+    errcode: String,
 }
 
 /// Deserialize a 2xx federation response body, logging the parse error on
@@ -622,7 +697,7 @@ async fn parse_2xx<T: DeserializeOwned>(
 struct InviteRequest<'a> {
     event: &'a RawJsonValue,
     room_version: &'a str,
-    invite_room_state: &'a [Value],
+    invite_room_state: &'a [Raw<AnyStrippedStateEvent>],
 }
 
 /// Deserialized `make_join` response (mirror of the inbound
@@ -662,6 +737,22 @@ pub(crate) struct MakeLeaveResponse {
     pub(crate) room_version: String,
 }
 
+/// Deserialized `make_knock` response (mirror of the inbound
+/// `make_knock::ResponseBody`).
+#[derive(Deserialize)]
+pub(crate) struct MakeKnockResponse {
+    pub(crate) event: Box<RawJsonValue>,
+    pub(crate) room_version: String,
+}
+
+/// Deserialized `send_knock` response (mirror of the inbound
+/// `send_knock::ResponseBody`).
+#[derive(Deserialize)]
+pub(crate) struct SendKnockResponse {
+    #[serde(default)]
+    pub(crate) knock_room_state: Vec<Box<RawJsonValue>>,
+}
+
 /// Map the reqwest-backed client error onto the engine's neutral
 /// [`TransportError`] at the port boundary: status codes pass through (the
 /// sender still distinguishes 4xx from 5xx), everything else collapses to a
@@ -669,7 +760,7 @@ pub(crate) struct MakeLeaveResponse {
 impl From<FederationClientError> for TransportError {
     fn from(e: FederationClientError) -> Self {
         match e {
-            FederationClientError::Status(code) => TransportError::Status(code),
+            FederationClientError::Status(code, _) => TransportError::Status(code),
             other => TransportError::Transient(other.to_string()),
         }
     }
@@ -1018,7 +1109,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, FederationClientError::Status(500)),
+            matches!(err, FederationClientError::Status(500, _)),
             "got {err:?}"
         );
     }
@@ -1083,7 +1174,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, FederationClientError::Status(404)),
+            matches!(err, FederationClientError::Status(404, _)),
             "got {err:?}"
         );
     }
@@ -1156,7 +1247,7 @@ mod tests {
         let room: OwnedRoomId = room_id!("!room:example.org").to_owned();
         let err = client.backfill(&dest, &room, &[], 10).await.unwrap_err();
         assert!(
-            matches!(err, FederationClientError::Status(404)),
+            matches!(err, FederationClientError::Status(404, _)),
             "got {err:?}"
         );
     }
