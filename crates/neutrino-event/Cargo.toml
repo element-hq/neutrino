@@ -11,6 +11,9 @@ license.workspace = true
 # version.
 test-support = []
 
+[lints]
+workspace = true
+
 [dependencies]
 base64 = "0.22.1"
 # Event signing/verification (PeerAuthenticated links). Same version as

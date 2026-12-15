@@ -11,6 +11,9 @@ path = "src/main.rs"
 [features]
 multi-user-shim = ["neutrino-main/multi-user-shim"]
 
+[lints]
+workspace = true
+
 [dependencies]
 tokio.workspace = true
 

@@ -9,6 +9,9 @@ publish = false
 # and PRNG live here; the rig (real `neutrino` child processes + proxy partitions
 # + SIGKILL crash/revive) is `neutrino-testkit`. No docker, no `nctl`.
 
+[lints]
+workspace = true
+
 [dependencies]
 tokio = { workspace = true }
 reqwest = { version = "0.13.4", default-features = false, features = ["json"] }

@@ -27,6 +27,15 @@ resolver = "3"
 # the forks under `vendor/` keep their upstream licenses.
 license = "AGPL-3.0-only"
 
+[workspace.lints.rust]
+# `tokio_unstable` is a rustc cfg set via RUSTFLAGS (see neutrino-http's
+# `task-dump` feature), not a Cargo feature, so declare it to check-cfg to keep
+# `clippy -D warnings` clean whether or not the flag is present.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
+[workspace.lints.clippy]
+mod_module_files = "warn"
+
 [workspace.dependencies]
 async-trait = "0.1.89"
 clap = { version = "4.6.1", features = ["derive"] }
