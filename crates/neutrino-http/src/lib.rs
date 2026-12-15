@@ -132,6 +132,9 @@ struct App<S: Store> {
     /// timeout, and a restart discards the transfer's progress while its
     /// retransmissions keep competing for the link. See `federation::join`.
     joins: HashMap<(OwnedRoomId, OwnedUserId), federation::join::JoinWatch>,
+    /// In-flight outbound federated invites, keyed by (room, invitee). See
+    /// `federation::invite::PendingInvite`.
+    invites: HashMap<(OwnedRoomId, OwnedUserId), federation::invite::InviteWatch>,
     /// Testing-only access-token → user map (multi-user shim). See
     /// `multi_user`. Absent from the production single-user build.
     #[cfg(feature = "multi-user-shim")]
@@ -318,6 +321,7 @@ impl<S: Store> AppState<S> {
             shutdown,
             kick_backoff,
             joins: HashMap::new(),
+            invites: HashMap::new(),
             #[cfg(feature = "multi-user-shim")]
             user_tokens: Arc::new(Mutex::new(multi_user::UserTokens::new())),
         };
