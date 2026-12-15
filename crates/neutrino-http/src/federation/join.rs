@@ -301,6 +301,7 @@ pub(crate) async fn federated_join_if_remote<S: Store>(
 /// delivering to a server once its last member leaves, so a re-join must go
 /// through the remote handshake (which re-syncs us) rather than the local
 /// path, which would build on our stale heads and never reconcile.
+#[allow(clippy::result_large_err)] // see `membership::parse_room`
 pub(crate) async fn resident_candidates<S: Store>(
     state: &AppState<S>,
     room_id: &RoomId,

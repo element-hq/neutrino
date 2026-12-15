@@ -31,6 +31,8 @@ Deletion over addition. Trivial one-liners need no test.
 - No blocking calls inside async fns; use `tokio::task::spawn_blocking`.
 - Don't `.clone()` where a reference works.
 - Name complex types rather than nesting tuples and generics.
+- Module `foo` lives in `foo.rs`, its submodules in `foo/`; no `mod.rs`. The exception is shared integration-test helpers in `tests/common/mod.rs`, since Cargo builds each `tests/*.rs` as its own test crate.
+- Unit tests longer than ~250 lines go in their own file: `#[cfg(test)] mod tests;` in `foo.rs`, body in `foo/tests.rs`. A module with several test modules gives each its own file in `foo/` (`foo/<name>_tests.rs`).
 
 ## comment rules
 

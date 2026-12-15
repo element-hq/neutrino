@@ -9,6 +9,9 @@ license.workspace = true
 # toggleable proxy partitions and real SIGKILL crash/revive. Shared by the
 # `neutrino` crate's integration tests and the `converge` fuzzer. Depends on no
 # other neutrino crate — it spawns a binary at a caller-provided path.
+[lints]
+workspace = true
+
 [dependencies]
 axum = "0.8.7"
 libc = "0.2.186"

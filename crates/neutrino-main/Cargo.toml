@@ -9,6 +9,9 @@ multi-user-shim = ["neutrino-http/multi-user-shim"]
 # Diagnostic-only passthrough — see neutrino-http's `task-dump`.
 task-dump = ["neutrino-http/task-dump"]
 
+[lints]
+workspace = true
+
 [dependencies]
 tokio.workspace = true
 tracing.workspace = true
