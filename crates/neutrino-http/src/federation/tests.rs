@@ -5821,6 +5821,73 @@ async fn outbound_invite_federates_then_persists() {
     );
 }
 
+/// The invitee's server can offer the invite, and its user accept it, before
+/// the inviter has the `/invite` reply and commits the invite. A `make_join`
+/// arriving in that window is held until the commit and then granted.
+#[tokio::test]
+async fn make_join_waits_for_in_flight_outbound_invite() {
+    let (a_app, a_store, room_id, _alice, _join, _tempfile) = seed_joined_room().await;
+
+    // An invitee server that withholds its /invite reply until released.
+    let received = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let stub = axum::Router::new().route(
+        "/_matrix/federation/v2/invite/{room_id}/{event_id}",
+        axum::routing::put({
+            let (received, release) = (received.clone(), release.clone());
+            move |axum::Json(body): axum::Json<Value>| async move {
+                received.notify_one();
+                release.notified().await;
+                axum::Json(json!({ "event": body["event"] }))
+            }
+        }),
+    );
+    let stub_name = crate::test_support::spawn_stub(stub).await;
+    let dave = format!("@dave:{stub_name}");
+    let dave_uid: OwnedUserId = dave.parse().unwrap();
+
+    let invite = tokio::spawn({
+        let (a_app, path) = (
+            a_app.clone(),
+            format!("/_matrix/client/v3/rooms/{room_id}/invite"),
+        );
+        async move { post_json(&a_app, &path, &json!({ "user_id": dave })).await }
+    });
+    received.notified().await;
+
+    let make_join = tokio::spawn({
+        let req = Request::builder()
+            .method("GET")
+            .uri(make_join_path(&room_id, dave_uid.as_str()))
+            .header(
+                "authorization",
+                format!(r#"X-Matrix origin="{stub_name}",destination="example.org""#),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let a_app = a_app.clone();
+        async move { oneshot_json(&a_app, req).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !make_join.is_finished(),
+        "make_join must wait for the in-flight invite"
+    );
+
+    release.notify_one();
+    let (status, body) = invite.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "invite: {body}");
+    let (status, body) = make_join.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "make_join: {body}");
+    assert!(
+        a_store
+            .current_state_event(&room_id, "m.room.member", dave_uid.as_str())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// Invitee server unreachable ⇒ CSAPI errors (502) and **nothing** is persisted
 /// locally (the atomicity property — federate-then-persist).
 #[tokio::test]

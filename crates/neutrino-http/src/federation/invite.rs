@@ -40,10 +40,11 @@ use axum::{
 use neutrino_store::{OobWrite, StateStore};
 use ruma::events::AnyStrippedStateEvent;
 use ruma::serde::Raw;
-use ruma::{OwnedUserId, RoomId, UserId};
+use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue as RawJsonValue;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::federation::client::FederationClientError;
@@ -236,6 +237,52 @@ const STRIPPED_STATE_TYPES: &[&str] = &[
     "m.room.topic",
 ];
 
+/// A waiter's handle onto an in-flight outbound invite: `changed()` errors once
+/// the invite has been committed or abandoned.
+pub(crate) type InviteWatch = watch::Receiver<()>;
+
+/// Registers an outbound invite in `App::invites` for as long as it lives.
+///
+/// The invitee's server offers the invite to its user as soon as it answers
+/// `/invite`, but we commit it only once that answer arrives; over a slow link
+/// the invitee's `make_join` can arrive in between. `make_join` waits on the
+/// registered [`InviteWatch`] so that join is judged against the committed
+/// invite rather than refused.
+struct PendingInvite<S: Store> {
+    state: AppState<S>,
+    key: (OwnedRoomId, OwnedUserId),
+    watch: InviteWatch,
+    _settled: watch::Sender<()>,
+}
+
+impl<S: Store> PendingInvite<S> {
+    fn register(state: &AppState<S>, room_id: &RoomId, invitee: &UserId) -> Self {
+        let (settled, watch) = watch::channel(());
+        let key = (room_id.to_owned(), invitee.to_owned());
+        lock_app(state).invites.insert(key.clone(), watch.clone());
+        Self {
+            state: state.clone(),
+            key,
+            watch,
+            _settled: settled,
+        }
+    }
+}
+
+impl<S: Store> Drop for PendingInvite<S> {
+    fn drop(&mut self) {
+        let mut app = lock_app(&self.state);
+        // A concurrent invite of the same user may have replaced our entry.
+        if app
+            .invites
+            .get(&self.key)
+            .is_some_and(|w| w.same_channel(&self.watch))
+        {
+            app.invites.remove(&self.key);
+        }
+    }
+}
+
 /// Outbound CSAPI `/invite` of a **remote** user: **federate-then-persist,
 /// atomic, non-durable** (the client is the retry mechanism — no outbox). Build
 /// a candidate invite off current heads (not persisted) → `PUT /invite/v2` to
@@ -308,6 +355,7 @@ pub(crate) async fn federated_invite<S: Store>(
         }
     };
     let irs = stripped_room_state(&*store, room_id, Some(&sender)).await;
+    let _pending = PendingInvite::register(state, room_id, target);
     let returned = match client
         .invite(
             target.server_name(),

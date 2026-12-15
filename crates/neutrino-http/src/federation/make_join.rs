@@ -95,6 +95,15 @@ pub(crate) async fn handle<S: Store>(
         ));
     }
 
+    let pending_invite = lock_app(&state)
+        .invites
+        .get(&(room_id.clone(), user_id.clone()))
+        .cloned();
+    if let Some(mut settled) = pending_invite {
+        // Resolves only when the sender drops, i.e. the invite is committed or abandoned.
+        let _ = settled.changed().await;
+    }
+
     // (3) — join-rules gate.
     check_can_join(&*store, &room_id, &user_id).await?;
     let our_server = OwnedServerName::try_from(our_name.as_str())
