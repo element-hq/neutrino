@@ -22,7 +22,6 @@ use std::future::Future;
 use std::pin::Pin;
 
 use neutrino_store::IdentityStore;
-use rand::RngCore;
 use tokio::sync::watch;
 
 /// What a federation medium's factory returns: the datagram link plus the
@@ -382,7 +381,7 @@ async fn resolve_server_identity(
     store: &SqliteStore,
 ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let mut seed = [0u8; 32];
-    rand::rng().fill_bytes(&mut seed);
+    rand::fill(&mut seed);
     let secret = store.get_or_create_node_secret(seed).await?;
     if config.server_name.is_empty() {
         config.server_name = server_identity_from_secret(&secret);

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use neutrino_event::{Event, RoomVersion, RoomVersions};
 use neutrino_store::{RoomStore, StagingStore, StorageError};
-use rand::Rng;
 use ruma::{OwnedRoomId, RoomId, ServerName};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -42,7 +41,7 @@ pub(crate) fn jitter(ceiling: Duration) -> Duration {
     if max_ms == 0 {
         return Duration::ZERO;
     }
-    Duration::from_millis(rand::rng().random_range(0..=max_ms))
+    Duration::from_millis(rand::random_range(0..=max_ms))
 }
 
 /// Monotonic transaction-id source: `{startup_prefix}-{counter}`. The prefix

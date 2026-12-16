@@ -17,7 +17,7 @@ pub(crate) type UserTokens = HashMap<String, OwnedUserId>;
 /// shape. 32 random alphanumerics give ample collision resistance for a
 /// test server.
 pub(crate) fn mint_token() -> String {
-    use rand::Rng;
+    use rand::RngExt;
     use rand::distr::Alphanumeric;
     let suffix: String = rand::rng()
         .sample_iter(Alphanumeric)

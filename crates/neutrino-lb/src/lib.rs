@@ -84,6 +84,9 @@ pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn install_crypto_provider() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
+        // Deprecated for lacking post-quantum key exchange; aws-lc-rs, the only
+        // provider that has it, needs a C/CMake toolchain for the Android targets.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-deadpool-sqlite = { version = "0.13.0", features = ["bundled"] }
+deadpool-sqlite = { version = "0.15.0", features = ["bundled"] }
 
 async-trait.workspace = true
 ruma.workspace = true

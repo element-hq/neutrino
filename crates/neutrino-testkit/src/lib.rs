@@ -162,6 +162,8 @@ pub struct Harness {
 fn install_crypto_provider() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
+        // Same provider as `neutrino_lb::install_crypto_provider`.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
