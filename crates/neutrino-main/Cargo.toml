@@ -39,7 +39,7 @@ neutrino-store-sqlite = { path = "../neutrino-store-sqlite" }
 # secret is opaque entropy; the public-key fingerprint is one general encoding
 # of it (medium-agnostic — an injected link derives the same id, see
 # `LinkContext`).
-ed25519-dalek = "3.0.0"
+ed25519-dalek.workspace = true
 hex = "0.4.3"
 rand.workspace = true
 

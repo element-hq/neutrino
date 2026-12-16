@@ -156,6 +156,9 @@ jobs:
           } >> Cargo.toml
           echo '--- patched Cargo.toml tail ---'
           tail -n 5 Cargo.toml
+          # neutrino-iroh's lockfile pins the old neutrino's transitive deps,
+          # which can sit below this commit's minimums.
+          cargo update --recursive -p neutrino-ffi -p neutrino-main
       - name: Build the .aar
         working-directory: neutrino-iroh
         run: ABIS="arm64-v8a" ./build-aar.sh
