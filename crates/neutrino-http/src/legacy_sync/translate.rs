@@ -10,14 +10,15 @@
 //! `legacy_sync` proper; these helpers have no I/O, no awaits, and
 //! no fallible logic on the happy path so they're easy to test.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use crate::sliding_sync::SyncResponse;
 use neutrino_event::event_view;
 use neutrino_store::Membership;
+use ruma::OwnedEventId;
 use ruma::api::client::sync::sync_events::msc4186;
-use ruma::events::{AnyStrippedStateEvent, StateEventType};
+use ruma::events::{AnyStrippedStateEvent, AnySyncStateEvent, StateEventType};
 use ruma::serde::Raw;
 use serde_json::{Value, json};
 
@@ -158,8 +159,8 @@ const LEGACY_TIMELINE_LIMIT: u32 = 50;
 ///
 /// Per-room `prev_batch` is the empty string (no `/messages` impl); `limited`
 /// is `false`. `state` and `org.matrix.msc4222.state_after` are dual-emitted
-/// with identical contents, whether or not the client sent `use_state_after`,
-/// so clients that don't read `state_after` still see state.
+/// whether or not the client sent `use_state_after`; `state` omits the state
+/// events the timeline carries, as it is the state before the timeline.
 pub fn translate_response(resp: SyncResponse) -> Value {
     let mut join = serde_json::Map::new();
     let mut invite = serde_json::Map::new();
@@ -234,8 +235,14 @@ enum Bucket {
 /// Shape for a joined or left room. Both buckets use the identical shape;
 /// the difference is *which* outer key they live under.
 fn joined_room_shape(room: &msc4186::response::Room) -> Value {
-    let state_events: Vec<&ruma::serde::Raw<ruma::events::AnySyncStateEvent>> =
-        room.required_state.iter().collect();
+    let event_id = |ev: &Raw<_>| ev.get_field::<OwnedEventId>("event_id").ok().flatten();
+    let in_timeline: HashSet<OwnedEventId> = room.timeline.iter().filter_map(event_id).collect();
+    let state_after: Vec<&Raw<AnySyncStateEvent>> = room.required_state.iter().collect();
+    let state_events: Vec<&Raw<AnySyncStateEvent>> = room
+        .required_state
+        .iter()
+        .filter(|ev| event_id(ev.cast_ref()).is_none_or(|id| !in_timeline.contains(&id)))
+        .collect();
     json!({
         "timeline": {
             "events": room.timeline,
@@ -246,7 +253,7 @@ fn joined_room_shape(room: &msc4186::response::Room) -> Value {
             "events": state_events,
         },
         "org.matrix.msc4222.state_after": {
-            "events": state_events,
+            "events": state_after,
         },
         "ephemeral": {"events": []},
         "account_data": {"events": []},

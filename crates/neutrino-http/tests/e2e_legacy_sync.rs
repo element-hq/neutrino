@@ -105,16 +105,18 @@ async fn send_event_then_legacy_sync_delivers_it_in_timeline() {
         "the message we PUT shows up in the legacy timeline: {timeline:?}",
     );
 
-    // `state` and `org.matrix.msc4222.state_after` are both present and
-    // carry identical content.
-    let state = &room_v["state"]["events"];
-    let state_after = &room_v["org.matrix.msc4222.state_after"]["events"];
-    assert!(state.is_array(), "state.events present");
-    assert!(state_after.is_array(), "state_after.events present");
-    assert_eq!(
-        state, state_after,
-        "state and state_after carry identical events"
-    );
+    // `state` is `state_after` without the state events the timeline carries.
+    let state = room_v["state"]["events"]
+        .as_array()
+        .expect("state.events present");
+    let state_after = room_v["org.matrix.msc4222.state_after"]["events"]
+        .as_array()
+        .expect("state_after.events present");
+    let expected: Vec<&Value> = state_after
+        .iter()
+        .filter(|ev| !timeline.iter().any(|t| t["event_id"] == ev["event_id"]))
+        .collect();
+    assert_eq!(state.iter().collect::<Vec<_>>(), expected);
 }
 
 #[tokio::test]
@@ -149,21 +151,28 @@ async fn legacy_sync_advertises_state_after_alongside_state() {
         .as_array()
         .expect("state_after.events array");
 
-    // Identical contents.
-    assert_eq!(state_events, state_after_events);
+    // The initial timeline holds the whole room, so its state is all in
+    // `state_after` and none of it in `state`.
+    assert_eq!(state_events, &Vec::<Value>::new());
 
     // The name event we asked for is in there.
-    let has_name = state_events.iter().any(|ev| {
+    let has_name = state_after_events.iter().any(|ev| {
         ev.get("type").and_then(|v| v.as_str()) == Some("m.room.name")
             && ev.pointer("/content/name").and_then(|v| v.as_str()) == Some("My Legacy Room")
     });
-    assert!(has_name, "m.room.name event present: {state_events:?}");
+    assert!(
+        has_name,
+        "m.room.name event present: {state_after_events:?}"
+    );
 
     // And the create event (every room has one).
-    let has_create = state_events
+    let has_create = state_after_events
         .iter()
         .any(|ev| ev.get("type").and_then(|v| v.as_str()) == Some("m.room.create"));
-    assert!(has_create, "m.room.create event present: {state_events:?}");
+    assert!(
+        has_create,
+        "m.room.create event present: {state_after_events:?}"
+    );
 }
 
 #[tokio::test]
@@ -374,16 +383,19 @@ async fn legacy_sync_create_event_carries_room_id_and_event_id() {
     assert_eq!(status, StatusCode::OK);
 
     // The create event is delivered as state on initial sync (via the
-    // wildcard required_state pulled into rooms.join.<id>.state.events).
+    // wildcard required_state pulled into
+    // rooms.join.<id>.org.matrix.msc4222.state_after.events).
     let state_events = body
-        .pointer(&format!("/rooms/join/{room_id}/state/events"))
+        .pointer(&format!(
+            "/rooms/join/{room_id}/org.matrix.msc4222.state_after/events"
+        ))
         .and_then(Value::as_array)
-        .expect("state.events is an array");
+        .expect("state_after.events is an array");
 
     let create = state_events
         .iter()
         .find(|ev| ev.get("type").and_then(Value::as_str) == Some("m.room.create"))
-        .expect("create event present in initial-sync state");
+        .expect("create event present in initial-sync state_after");
 
     assert!(
         create
