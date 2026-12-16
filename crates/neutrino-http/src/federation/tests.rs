@@ -8355,10 +8355,10 @@ async fn send_oob_rejection_not_naming_the_knock_is_ignored() {
     assert_eq!(stub.event.event_id, knock.event_id);
 }
 
-/// Knocking again while knocked keeps the original knock (and its reason),
-/// without a second handshake.
+/// Knocking again while knocked out of band repeats the handshake, so the
+/// resident records the second knock and its reason.
 #[tokio::test]
-async fn outbound_knock_again_while_knocked_is_idempotent() {
+async fn outbound_knock_again_while_knocked_repeats_the_handshake() {
     let alice = alice();
     let (b_name, b_store, room_id, _b_tempfile) = serve_knockable_resident().await;
     let (a_store, _a_temp) = fresh_store().await;
@@ -8380,9 +8380,60 @@ async fn outbound_knock_again_while_knocked_is_idempotent() {
         .await
         .unwrap()
         .expect("alice member on B");
-    assert_eq!(member.event_id, first.event.event_id);
+    assert_ne!(member.event_id, first.event.event_id);
     let content: Value = serde_json::from_str(member.content.get()).unwrap();
-    assert_eq!(content["reason"], "first");
+    assert_eq!(content["membership"], "knock");
+    assert_eq!(content["reason"], "second");
+    let stub = a_store
+        .get_oob_membership(&room_id, &alice)
+        .await
+        .unwrap()
+        .expect("knock stub");
+    assert_eq!(stub.event.event_id, member.event_id);
+}
+
+/// A knock the resident rejected while the knocking server still holds the
+/// knock stub: knocking again reaches the resident and knocks anew.
+#[tokio::test]
+async fn outbound_knock_after_unseen_rejection_knocks_again() {
+    let alice = alice();
+    let (b_name, b_store, room_id, _b_tempfile) = serve_knockable_resident().await;
+    let (a_store, _a_temp) = fresh_store().await;
+    let a_router = router_with_store(config(), a_store.clone());
+    let path = format!("/_matrix/client/v3/knock/{room_id}?via={b_name}");
+
+    let (status, body) = post_json(&a_router, &path, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let knock = b_store
+        .current_state_event(&room_id, "m.room.member", alice.as_str())
+        .await
+        .unwrap()
+        .expect("alice member on B");
+
+    let bob: OwnedUserId = format!("@bob:{b_name}").parse().unwrap();
+    let rejection = EventBuilder::new(
+        bob,
+        "m.room.member".to_owned(),
+        neutrino_event::base_version().clone(),
+    )
+    .room_id(room_id.clone())
+    .state_key(alice.to_string())
+    .content(json!({ "membership": "leave" }))
+    .prev_events(vec![knock.event_id.clone()])
+    .prev_state_events(vec![knock.event_id.clone()])
+    .build()
+    .expect("build rejection");
+    b_store.persist_event(&rejection, &[]).await.unwrap();
+
+    let (status, body) = post_json(&a_router, &path, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let member = b_store
+        .current_state_event(&room_id, "m.room.member", alice.as_str())
+        .await
+        .unwrap()
+        .expect("alice member on B");
+    assert_eq!(membership_str(&member).as_deref(), Some("knock"));
+    assert_ne!(member.event_id, knock.event_id);
 }
 
 /// A resident that does not know the room answers `make_knock` with a 404,
