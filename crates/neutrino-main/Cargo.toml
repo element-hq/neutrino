@@ -5,6 +5,10 @@ edition = "2024"
 license.workspace = true
 
 [features]
+default = ["ring"]
+# rustls crypto provider; see neutrino-lb.
+ring = ["neutrino-http/ring", "neutrino-lb/ring"]
+aws-lc-rs = ["neutrino-http/aws-lc-rs", "neutrino-lb/aws-lc-rs"]
 multi-user-shim = ["neutrino-http/multi-user-shim"]
 # Diagnostic-only passthrough — see neutrino-http's `task-dump`.
 task-dump = ["neutrino-http/task-dump"]
@@ -26,8 +30,8 @@ neutrino-ctl = { path = "../neutrino-ctl" }
 # The trust policy seam: LinkTrust carries a KeyResolver, and the entrypoint
 # maps it onto the Provenance/EventSigner pair the http stack runs under.
 neutrino-event = { path = "../neutrino-event" }
-neutrino-http = { path = "../neutrino-http" }
-neutrino-lb = { path = "../neutrino-lb" }
+neutrino-http = { path = "../neutrino-http", default-features = false }
+neutrino-lb = { path = "../neutrino-lb", default-features = false }
 neutrino-store = { path = "../neutrino-store" }
 neutrino-store-sqlite = { path = "../neutrino-store-sqlite" }
 
@@ -35,7 +39,7 @@ neutrino-store-sqlite = { path = "../neutrino-store-sqlite" }
 # secret is opaque entropy; the public-key fingerprint is one general encoding
 # of it (medium-agnostic — an injected link derives the same id, see
 # `LinkContext`).
-ed25519-dalek = "2.2.0"
+ed25519-dalek.workspace = true
 hex = "0.4.3"
 rand.workspace = true
 

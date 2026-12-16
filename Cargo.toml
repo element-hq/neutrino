@@ -39,7 +39,7 @@ mod_module_files = "warn"
 [workspace.dependencies]
 async-trait = "0.1.89"
 clap = { version = "4.6.1", features = ["derive"] }
-rand = "0.9.2"
+rand = "0.10"
 ruma = "0.18.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
@@ -50,9 +50,10 @@ tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 uniffi = { version = "0.31.1" }
 proptest = "1"
-# Pinned to the 0.11 RC while iroh (which required it) was in-tree;
-# neutrino-event's hashing is written against the 0.11 API, so the pin stays.
-sha2 = "=0.11.0-rc.5"
+# Use the prereleases iroh 0.98 pins exactly so neutrino-iroh can
+# resolve a single version, while we can use a newer version.
+sha2 = "0.11.0-rc.5"
+ed25519-dalek = "3.0.0-pre.6"
 
 # The coap / coap-lite forks are in-house under vendor/ and reached by path
 # deps from neutrino-lb — see the exclude note above. Fork provenance:

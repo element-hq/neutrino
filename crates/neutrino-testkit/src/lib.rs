@@ -162,6 +162,9 @@ pub struct Harness {
 fn install_crypto_provider() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
+        // Deprecated for lacking post-quantum key exchange, which the test
+        // harness's loopback client does not need.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

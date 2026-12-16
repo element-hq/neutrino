@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 
+[features]
+default = ["ring"]
+# The rustls crypto provider `install_crypto_provider` installs. aws-lc-rs takes
+# precedence when both are enabled.
+ring = ["rustls/ring"]
+aws-lc-rs = ["rustls/aws_lc_rs"]
+
 [lints]
 workspace = true
 
@@ -23,15 +30,16 @@ ciborium = "0.2.2"
 # Server::*_with_config + the RFC 9177 conformance fix, none of which upstream
 # carries. Path deps (not [patch]) so they resolve identically when this repo
 # is consumed as a git dependency (patch tables don't cross workspace roots).
-coap = { path = "../../vendor/coap-rs", features = ["q-block"] }
+# `dtls` is off: it is unused and links ring through rustls 0.21.
+coap = { path = "../../vendor/coap-rs", default-features = false, features = ["q-block", "router"] }
 coap-lite = { path = "../../vendor/coap-lite" }
 reqwest = { version = "0.13.4", default-features = false }
-base64 = "0.22.1"
+base64 = "0.23.1"
 # reqwest has no TLS backend in this workspace, but an out-of-tree composition
 # (the iroh/BLE medium) feature-unifies it onto rustls with no default crypto
 # provider — every process that builds a `reqwest::Client` must then install one
-# first (see `install_crypto_provider`). ring keeps it aws-lc-rs-free.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# first (see `install_crypto_provider`).
+rustls = { version = "0.23", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
