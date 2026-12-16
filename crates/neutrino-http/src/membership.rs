@@ -464,8 +464,10 @@ pub(crate) async fn join_by_id_or_alias<S: Store>(
 /// [`join_by_id_or_alias`]. A room whose copy here is not live goes through
 /// the federated handshake (`federation::knock::federated_knock`) via the
 /// `via` / `server_name` hints; otherwise the knock is a local member event,
-/// authorised by rule 5.7. Knocking again while knocked is an idempotent `200`
-/// that keeps the original knock, as Synapse does.
+/// authorised by rule 5.7. Knocking again while knocked in a live room is an
+/// idempotent `200` that keeps the original knock, as Synapse does. An
+/// out-of-band knock is re-sent through the handshake: the resident may have
+/// rejected it without this server learning of the leave.
 pub(crate) async fn knock<S: Store>(
     state: State<AppState<S>>,
     AuthUser(sender): AuthUser,
@@ -482,7 +484,7 @@ pub(crate) async fn knock<S: Store>(
     };
     let store = lock_app(&state.0).store.clone();
     match store.resolved_member_event(&room, &sender).await {
-        Ok(Some(r)) if r.membership == Membership::Knock => {
+        Ok(Some(r)) if r.membership == Membership::Knock && !r.out_of_band => {
             return (StatusCode::OK, Json(json!({ "room_id": room }))).into_response();
         }
         Ok(_) => {}
