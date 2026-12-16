@@ -34,6 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
       - run: cargo clippy -- -D warnings
       - run: cargo clippy -p neutrino-http --tests --features multi-user-shim -- -D warnings
+      - run: cargo clippy -p neutrino-ffi -p neutrino --no-default-features --features aws-lc-rs -- -D warnings
 
   test:
     runs-on: ubuntu-latest

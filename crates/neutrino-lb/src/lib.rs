@@ -71,7 +71,11 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// its headers are ready.
 pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Install rustls' ring crypto provider as the process default, once.
+#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+compile_error!("neutrino-lb needs a crypto provider: enable `ring` or `aws-lc-rs`");
+
+/// Install the rustls crypto provider selected by the `ring` / `aws-lc-rs`
+/// features as the process default, once.
 ///
 /// In this workspace reqwest carries no TLS backend, but an out-of-tree
 /// composition (the iroh/BLE medium) feature-unifies reqwest onto rustls with
@@ -84,10 +88,14 @@ pub(crate) const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn install_crypto_provider() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
-        // Deprecated for lacking post-quantum key exchange; aws-lc-rs, the only
-        // provider that has it, needs a C/CMake toolchain for the Android targets.
+        #[cfg(feature = "aws-lc-rs")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        // Deprecated for lacking post-quantum key exchange, which the
+        // `aws-lc-rs` provider has.
+        #[cfg(not(feature = "aws-lc-rs"))]
         #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
     });
 }
 

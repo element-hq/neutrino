@@ -9,6 +9,10 @@ name = "neutrino"
 path = "src/main.rs"
 
 [features]
+default = ["ring"]
+# rustls crypto provider; see neutrino-lb.
+ring = ["neutrino-main/ring"]
+aws-lc-rs = ["neutrino-main/aws-lc-rs"]
 multi-user-shim = ["neutrino-main/multi-user-shim"]
 
 [lints]
@@ -17,7 +21,7 @@ workspace = true
 [dependencies]
 tokio.workspace = true
 
-neutrino-main = { path = "../neutrino-main" }
+neutrino-main = { path = "../neutrino-main", default-features = false }
 
 [dev-dependencies]
 neutrino-testkit = { path = "../neutrino-testkit" }

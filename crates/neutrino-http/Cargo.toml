@@ -5,6 +5,11 @@ edition = "2024"
 license.workspace = true
 
 [features]
+default = ["ring"]
+# rustls crypto provider; see neutrino-lb.
+ring = ["neutrino-lb/ring"]
+aws-lc-rs = ["neutrino-lb/aws-lc-rs"]
+
 # Testing-only multi-user identity shim. Enables per-request Bearer-token →
 # user resolution and per-user /register + /login. OFF in the Android/FFI
 # build; ON for the local dev binary and the Complement image.
@@ -39,7 +44,7 @@ tracing.workspace = true
 neutrino-event = { path = "../neutrino-event" }
 neutrino-ctl = { path = "../neutrino-ctl" }
 neutrino-engine = { path = "../neutrino-engine" }
-neutrino-lb = { path = "../neutrino-lb" }
+neutrino-lb = { path = "../neutrino-lb", default-features = false }
 neutrino-room = { path = "../neutrino-room" }
 neutrino-store = { path = "../neutrino-store" }
 reqwest = { version = "0.13.4", default-features = false, features = ["json"] }
